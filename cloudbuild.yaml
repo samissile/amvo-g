@@ -1,9 +1,13 @@
 steps:
-  # Step 1: Build the Docker image
+  # Step 1: Build the Docker image locally
   - name: 'gcr.io/cloud-builders/docker'
     args: ['build', '-t', 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA', '.']
 
-  # Step 2: Deploy the newly built image to Cloud Run
+  # Step 2: Push the Docker image to the registry immediately
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['push', 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA']
+
+  # Step 3: Deploy the pushed image to Cloud Run
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     entrypoint: gcloud
     args:
@@ -14,9 +18,6 @@ steps:
     - 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA'
     - '--region'
     - 'asia-east1'
-
-images:
-- 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA'
 
 options:
   logging: CLOUD_LOGGING_ONLY
