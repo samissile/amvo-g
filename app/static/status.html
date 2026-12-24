@@ -59,6 +59,7 @@
       align-items: center;
       margin-bottom: 30px;
       position: relative;
+      gap: 12px;
     }
 
     h1 {
@@ -84,6 +85,21 @@
     .dark-mode-toggle:hover {
       background: var(--dark-green);
       transform: scale(1.1);
+    }
+
+    .logout-btn {
+      background: #e53935;
+      color: white;
+      border: none;
+      padding: 8px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .logout-btn:hover {
+      background: #c62828;
     }
 
     /* TAB STYLES */
@@ -280,6 +296,11 @@
       margin-top: 4px;
     }
 
+	.status-error {
+	  color: #c62828;
+	  font-weight: 600;
+	}
+
     .task-actions {
       display: flex;
       gap: 10px;
@@ -406,36 +427,41 @@
       margin-bottom: 15px;
     }
 
-    @media (max-width: 600px) {
-      .container {
-        padding: 15px;
-      }
+    .admin-links {
+      margin-top: 20px;
+      font-size: 13px;
+      color: var(--text-light);
+    }
 
-      .task-item {
-        flex-direction: column;
-        align-items: flex-start;
-      }
-
-      .task-actions {
-        width: 100%;
-      }
-
-      .task-actions button,
-      .task-actions a {
-        flex: 1;
-      }
-
-      .tabs {
-        gap: 5px;
-      }
-
-      .tab-button {
-        padding: 10px 12px;
-        font-size: 14px;
-      }
+    .admin-links a {
+      color: var(--primary-green);
+      text-decoration: none;
+      margin: 0 6px;
     }
   </style>
   <script>
+function parseSQLiteUtc(ts) {
+  // SQLite CURRENT_TIMESTAMP format: "YYYY-MM-DD HH:MM:SS" (UTC)
+  if (!ts) return null;
+  const iso = ts.replace(' ', 'T') + 'Z';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function formatLocalDateTime(ts) {
+  const d = parseSQLiteUtc(ts);
+  if (!d) return ts || '';
+  return d.toLocaleString('zh-TW', { hour12: false });
+}
+
+function localizeTaskTimestamps() {
+  document.querySelectorAll('.task-timestamp[data-utc]').forEach(el => {
+    const utc = el.getAttribute('data-utc');
+    const local = formatLocalDateTime(utc);
+    el.textContent = `⏰ ${local}`;
+  });
+}
+
 function toggleDarkMode() {
   const html = document.documentElement;
   html.classList.toggle('dark-mode');
@@ -443,27 +469,14 @@ function toggleDarkMode() {
 }
 
 function switchTab(tabName) {
-  // Hide all tabs
   document.querySelectorAll('.tab-content').forEach(tab => {
     tab.classList.remove('active');
   });
-  
-  // Remove active class from all buttons
   document.querySelectorAll('.tab-button').forEach(btn => {
     btn.classList.remove('active');
   });
-  
-  // Show selected tab
   document.getElementById(`tab-${tabName}`).classList.add('active');
   event.target.classList.add('active');
-}
-
-function formatFileSize(bytes) {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
 }
 
 function formatDuration(seconds) {
@@ -471,51 +484,44 @@ function formatDuration(seconds) {
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
   const secs = seconds % 60;
-  
-  if (hours > 0) {
-    return `${hours}h ${minutes}m`;
-  } else if (minutes > 0) {
-    return `${minutes}m ${secs}s`;
-  } else {
-    return `${secs}s`;
-  }
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
 }
 
-function formatDate(dateString) {
-  const date = new Date(dateString);
-  const now = new Date();
-  const diffMs = now - date;
-  const diffMins = Math.floor(diffMs / 60000);
-  const diffHours = Math.floor(diffMs / 3600000);
-  const diffDays = Math.floor(diffMs / 86400000);
-  
-  if (diffMins < 1) return '剛剛';
-  if (diffMins < 60) return `${diffMins}分鐘前`;
-  if (diffHours < 24) return `${diffHours}小時前`;
-  if (diffDays < 7) return `${diffDays}天前`;
-  
-  return date.toLocaleString('zh-TW');
+const pollTimers = new Map();
+
+function schedulePoll(taskId, delayMs = 5000) {
+  if (pollTimers.has(taskId)) clearTimeout(pollTimers.get(taskId));
+  const t = setTimeout(() => pollStatus(taskId), delayMs);
+  pollTimers.set(taskId, t);
 }
 
-function pollStatus(taskId, apiKey) {
+function pollStatus(taskId, attempt = 0) {
   if (!taskId || taskId === 'undefined') return;
-  
-  fetch(`/status/${taskId}?api_key=${apiKey}`)
+
+  fetch(`/status/${taskId}`)
     .then(response => {
-      if (!response.ok) throw new Error(`Status check failed: ${response.status}`);
+      if (!response.ok) {
+        const err = new Error(`Status check failed: ${response.status}`);
+        err.status = response.status;
+        throw err;
+      }
       return response.json();
     })
     .then(data => {
+      const taskEl = document.getElementById(`task-${taskId}`);
+      if (!taskEl) return;
+
       const progressEl = document.getElementById(`progress-${taskId}`);
+      if (!progressEl) return;
+
       const downloadBtn = document.getElementById(`download-${taskId}`);
       const progressBar = document.getElementById(`bar-${taskId}`);
-      const sizeEl = document.querySelector(`#task-${taskId} .task-size`);
-      const durationEl = document.querySelector(`#task-${taskId} .task-duration`);
-      const filenameEl = document.querySelector(`#task-${taskId} .task-filename`);
-      
-      if (!progressEl) return; // Task element removed
-      
-      // ✅ NEW: Update filename if available (for both file uploads and YouTube)
+      const sizeEl = taskEl.querySelector('.task-size');
+      const durationEl = taskEl.querySelector('.task-duration');
+      const filenameEl = taskEl.querySelector('.task-filename');
+
       if (filenameEl && data.filename) {
         const sourceType = data.source_type || 'upload';
         const icon = sourceType === 'youtube' ? '🎥' : '📄';
@@ -523,87 +529,83 @@ function pollStatus(taskId, apiKey) {
         const badgeText = sourceType === 'youtube' ? 'YouTube' : '檔案';
         filenameEl.innerHTML = `${icon} <span class="source-badge ${badgeClass}">${badgeText}</span> ${data.filename}`;
       }
-      
-      // Update metadata
+
       if (data.file_size > 0 && sizeEl) {
         const sizeMB = (data.file_size / 1024 / 1024).toFixed(2);
         sizeEl.innerHTML = `💾 ${sizeMB} MB`;
       }
-      
+
       if (data.audio_duration > 0 && durationEl) {
         durationEl.innerHTML = `⏱️ ${formatDuration(data.audio_duration)}`;
       }
-      
-      if (progressBar) {
-        progressBar.style.width = `${data.progress}%`;
-      }
-      
-      progressEl.innerText = `${data.progress}% - ${data.status}`;
-      
+
+      if (progressBar) progressBar.style.width = `${data.progress}%`;
+
       if (data.status === 'done') {
-        downloadBtn.style.display = 'inline-block';
-        downloadBtn.disabled = false;
-      } else if (data.status === 'error') {
-        progressEl.innerText += ` 錯誤: ${data.error}`;
-        downloadBtn.disabled = true;
-      } else {
-        setTimeout(() => pollStatus(taskId, apiKey), 5000);
+        progressEl.innerHTML = `✅ 已完成`;
+        if (downloadBtn) {
+          downloadBtn.style.display = 'inline-block';
+          downloadBtn.disabled = false;
+        }
+        return; // stop polling terminal
       }
+
+      if (data.status === 'error') {
+        const msg = data.error ? `：${data.error}` : '';
+        progressEl.innerHTML = `<span class="status-error">❌ 失敗${msg}</span>`;
+        if (downloadBtn) downloadBtn.disabled = true;
+        return; // stop polling terminal
+      }
+
+      progressEl.innerText = `${data.progress}% - ${data.status}`;
+      schedulePoll(taskId, 7000); // slower normal polling
     })
     .catch(error => {
       console.error('Status poll failed:', error);
+
       const progressEl = document.getElementById(`progress-${taskId}`);
-      if (progressEl) {
-        progressEl.innerText += ` 錯誤: ${error.message}`;
+      if (progressEl && !(error.status === 429)) {
+        progressEl.innerText = `${progressEl.innerText.split(' 錯誤:')[0]} 錯誤: ${error.message}`;
       }
+
+      // Exponential backoff on 429 / transient errors
+      const nextAttempt = Math.min(attempt + 1, 8);
+      const base = error.status === 429 ? 6000 : 4000;
+      const delay = Math.min(base * (2 ** nextAttempt), 60000);
+
+      schedulePoll(taskId, delay);
     });
 }
 
 function startFileUpload() {
-  const form = document.getElementById('upload-form');
   const fileInput = document.getElementById('file-input');
   const errorMsg = document.getElementById('file-error-message');
   const successMsg = document.getElementById('file-success-message');
-  
+  const prompt = document.getElementById('file-custom-prompt').value;
+  const transcriptionContext = document.getElementById('file-transcription-context').value;
+
   errorMsg.classList.remove('show');
   successMsg.classList.remove('show');
-  
+
   if (!fileInput.files || fileInput.files.length === 0) {
     errorMsg.innerText = '請選擇至少一個檔案';
     errorMsg.classList.add('show');
     return false;
   }
-  
+
   const formData = new FormData();
-  for (let file of fileInput.files) {
-    formData.append('files', file);
-  }
+  for (let file of fileInput.files) formData.append('files', file);
   formData.append('summarize', document.getElementById('file-summarize').checked ? 'true' : 'false');
-  formData.append('api_key', form.api_key.value);
-  
-  fetch('/transcribe', {
-    method: 'POST',
-    body: formData,
-    headers: { 'Accept': 'application/json' }
-  })
-  .then(response => {
-    if (!response.ok) {
-      return response.json().then(err => {
-        throw new Error(err.detail || `HTTP error! status: ${response.status}`);
-      });
-    }
-    return response.json();
-  })
+  formData.append('custom_prompt', prompt || '');
+  formData.append('transcription_context', transcriptionContext || '');
+
+  fetch('/transcribe', { method: 'POST', body: formData, headers: { 'Accept': 'application/json' } })
+  .then(r => r.ok ? r.json() : r.json().then(e => Promise.reject(e)))
   .then(data => {
-    if (!data.task_ids || data.task_ids.length === 0) throw new Error('No task_ids returned');
-    
     successMsg.innerText = `✅ ${data.message}`;
     successMsg.classList.add('show');
-    
-    // Add tasks to list
     const tasksList = document.getElementById('tasks');
-    const apiKey = form.api_key.value;
-    
+
     data.task_ids.forEach(taskId => {
       const now = new Date().toLocaleString('zh-TW');
       const li = document.createElement('li');
@@ -625,79 +627,57 @@ function startFileUpload() {
           </div>
         </div>
         <div class="task-actions">
-          <button id="download-${taskId}" class="btn-download" style="display:none" 
-            onclick="window.location.href='/download/${taskId}?api_key=${apiKey}'">
-            下載
-          </button>
+          <button id="download-${taskId}" class="btn-download" style="display:none" onclick="window.location.href='/download/${taskId}'">下載</button>
         </div>
       `;
-      
-      if (tasksList.firstChild) {
-        tasksList.insertBefore(li, tasksList.firstChild);
-      } else {
-        tasksList.appendChild(li);
-      }
-      
-      pollStatus(taskId, apiKey);
+      tasksList.prepend(li);
+      pollStatus(taskId);
     });
-    
-    // Clear form
+
     fileInput.value = '';
+    document.getElementById('file-custom-prompt').value = '';
+	document.getElementById('file-transcription-context').value = '';
   })
-  .catch(error => {
-    console.error('Upload failed:', error);
-    errorMsg.innerText = '轉錄失敗: ' + error.message;
+  .catch(err => {
+    errorMsg.innerText = '轉錄失敗: ' + (err.detail || err.message || 'Unknown');
     errorMsg.classList.add('show');
   });
-  
+
   return false;
 }
 
 function startYouTubeUpload() {
-  const form = document.getElementById('youtube-form');
   const urlInput = document.getElementById('youtube-urls');
   const errorMsg = document.getElementById('youtube-error-message');
   const successMsg = document.getElementById('youtube-success-message');
-  
+  const prompt = document.getElementById('youtube-custom-prompt').value;
+  const transcriptionContext = document.getElementById('youtube-transcription-context').value;
+  const urls = urlInput.value.trim();
+
   errorMsg.classList.remove('show');
   successMsg.classList.remove('show');
-  
-  const urls = urlInput.value.trim();
+
   if (!urls) {
     errorMsg.innerText = '請輸入至少一個 YouTube 連結';
     errorMsg.classList.add('show');
     return false;
   }
-  
+
   const formData = new FormData();
   formData.append('urls', urls);
   formData.append('summarize', document.getElementById('youtube-summarize').checked ? 'true' : 'false');
-  formData.append('api_key', form.api_key.value);
-  
-  fetch('/transcribe-youtube', {
-    method: 'POST',
-    body: formData,
-    headers: { 'Accept': 'application/json' }
-  })
-  .then(response => {
-    if (!response.ok) {
-      return response.json().then(err => {
-        throw new Error(err.detail || `HTTP error! status: ${response.status}`);
-      });
-    }
-    return response.json();
-  })
+  formData.append('custom_prompt', prompt || '');
+  formData.append('transcription_context', transcriptionContext || '');
+
+  fetch('/transcribe-youtube', { method: 'POST', body: formData, headers: { 'Accept': 'application/json' } })
+  .then(r => r.ok ? r.json() : r.json().then(e => Promise.reject(e)))
   .then(data => {
-    if (!data.task_ids || data.task_ids.length === 0) throw new Error('No task_ids returned');
-    
     successMsg.innerText = `✅ ${data.message}`;
     successMsg.classList.add('show');
-    
-    // Add tasks to list
+
     const tasksList = document.getElementById('tasks');
-    const apiKey = form.api_key.value;
     const urlList = urls.split('\n').filter(u => u.trim());
-    
+
     data.task_ids.forEach((taskId, index) => {
       const now = new Date().toLocaleString('zh-TW');
       const url = urlList[index] || 'YouTube';
@@ -720,31 +700,22 @@ function startYouTubeUpload() {
           </div>
         </div>
         <div class="task-actions">
-          <button id="download-${taskId}" class="btn-download" style="display:none" 
-            onclick="window.location.href='/download/${taskId}?api_key=${apiKey}'">
-            下載
-          </button>
+          <button id="download-${taskId}" class="btn-download" style="display:none" onclick="window.location.href='/download/${taskId}'">下載</button>
         </div>
       `;
-      
-      if (tasksList.firstChild) {
-        tasksList.insertBefore(li, tasksList.firstChild);
-      } else {
-        tasksList.appendChild(li);
-      }
-      
-      pollStatus(taskId, apiKey);
+      tasksList.prepend(li);
+      pollStatus(taskId);
     });
-    
-    // Clear form
+
     urlInput.value = '';
+    document.getElementById('youtube-custom-prompt').value = '';
+	document.getElementById('youtube-transcription-context').value = '';
   })
-  .catch(error => {
-    console.error('YouTube upload failed:', error);
-    errorMsg.innerText = '轉錄失敗: ' + error.message;
+  .catch(err => {
+    errorMsg.innerText = '轉錄失敗: ' + (err.detail || err.message || 'Unknown');
     errorMsg.classList.add('show');
   });
-  
+
   return false;
 }
 
@@ -756,29 +727,20 @@ function toggleHidden() {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-  // Load dark mode preference
   if (localStorage.getItem('darkMode') === 'true') {
     document.documentElement.classList.add('dark-mode');
   }
-  
-  // Set first tab as active
+  localizeTaskTimestamps();
   const firstTab = document.querySelector('.tab-button');
   if (firstTab) {
     firstTab.classList.add('active');
     const tabName = firstTab.getAttribute('onclick').match(/switchTab\('(\w+)'\)/)[1];
     document.getElementById(`tab-${tabName}`).classList.add('active');
   }
-  
-  // Re-poll any active tasks
-  const tasks = document.querySelectorAll('[id^="task-"]');
-  const apiKey = document.querySelector('input[name="api_key"]').value;
-  
-  tasks.forEach(task => {
+  document.querySelectorAll('[id^="task-"]').forEach(task => {
     const taskId = task.id.replace('task-', '');
     const status = task.querySelector(`#progress-${taskId}`).innerText;
-    if (!status.includes('done') && !status.includes('error')) {
-      pollStatus(taskId, apiKey);
-    }
+    if (!status.includes('done') && !status.includes('error')) pollStatus(taskId);
   });
 });
   </script>
@@ -788,32 +750,41 @@ document.addEventListener('DOMContentLoaded', function() {
     <div class="header-controls">
       <h1>🌿 AMVO AI</h1>
       <button class="dark-mode-toggle" onclick="toggleDarkMode()" title="切換深色模式">🌙</button>
+      <form action="/logout" method="post" style="margin:0;">
+        <button class="logout-btn" type="submit">登出</button>
+      </form>
     </div>
 
-    <!-- TABS -->
     <div class="tabs">
       <button class="tab-button" onclick="switchTab('upload')">📄 上傳檔案</button>
       <button class="tab-button" onclick="switchTab('youtube')">🎥 YouTube 連結</button>
       <button class="tab-button" onclick="switchTab('tasks')">📋 任務列表</button>
     </div>
 
-    <!-- TAB 1: FILE UPLOAD -->
     <div id="tab-upload" class="tab-content active">
       <h2>📄 上傳音檔</h2>
-      
+
       <div id="file-error-message" class="error-message"></div>
       <div id="file-success-message" class="success-message"></div>
 
       <form id="upload-form" onsubmit="return startFileUpload();">
-        <input type="hidden" name="api_key" value="{{ api_key }}" />
-        
         <div class="form-group">
-          <label for="file-input">選擇音檔 (MP3 / M4A / WAV):</label>
-          <input type="file" name="files" id="file-input" accept=".mp3,.m4a,.wav" multiple required />
+          <label for="file-input">選擇音檔 (MP3 / M4A / WAV / AAC / FLAC / OGG / OPUS / WMA / WEBM / MP4 / MKV):</label>
+          <input type="file" name="files" id="file-input" accept=".mp3,.m4a,.wav,.aac,.flac,.ogg,.opus,.wma,.webm,.mp4,.mkv" multiple required />
           <div class="help-text">
-            💡 支援多檔案上傳 | 單檔最大 500MB | 支援格式: MP3, M4A, WAV
+            💡 支援多檔案上傳 | 單檔最大 500MB | 支援格式: MP3, M4A, WAV, AAC, FLAC, OGG, OPUS, WMA, WEBM, MP4, MKV
           </div>
         </div>
+
+        <div class="form-group">
+          <label for="file-custom-prompt">自訂摘要 Prompt (可留空):</label>
+          <textarea id="file-custom-prompt" placeholder="若留空將使用系統預設提示詞"></textarea>
+        </div>
+		
+		<div class="form-group">
+		  <label for="file-transcription-context">轉錄上下文提示 (可留空):</label>
+		  <textarea id="file-transcription-context" placeholder="例如：人名、產品名、專有名詞、語言(廣東話/英文)"></textarea>
+		</div>
 
         <div class="checkbox">
           <input type="checkbox" name="summarize" id="file-summarize" checked />
@@ -824,16 +795,13 @@ document.addEventListener('DOMContentLoaded', function() {
       </form>
     </div>
 
-    <!-- TAB 2: YOUTUBE UPLOAD -->
     <div id="tab-youtube" class="tab-content">
       <h2>🎥 YouTube / 影片連結</h2>
-      
+
       <div id="youtube-error-message" class="error-message"></div>
       <div id="youtube-success-message" class="success-message"></div>
 
       <form id="youtube-form" onsubmit="return startYouTubeUpload();">
-        <input type="hidden" name="api_key" value="{{ api_key }}" />
-        
         <div class="form-group">
           <label for="youtube-urls">輸入影片連結 (每行一個):</label>
           <textarea name="urls" id="youtube-urls" placeholder="https://www.youtube.com/watch?v=...&#10;https://youtu.be/...&#10;https://vimeo.com/..." required></textarea>
@@ -841,6 +809,16 @@ document.addEventListener('DOMContentLoaded', function() {
             💡 支援 YouTube、Vimeo 等多個影片平台 | 每行輸入一個連結 | 自動下載為 64kbps 單聲道 MP3
           </div>
         </div>
+
+        <div class="form-group">
+          <label for="youtube-custom-prompt">自訂摘要 Prompt (可留空):</label>
+          <textarea id="youtube-custom-prompt" placeholder="若留空將使用系統預設提示詞"></textarea>
+        </div>
+		
+		<div class="form-group">
+		  <label for="youtube-transcription-context">轉錄上下文提示 (可留空):</label>
+		  <textarea id="youtube-transcription-context" placeholder="例如：人名、產品名、專有名詞、語言(廣東話/英文)"></textarea>
+		</div>
 
         <div class="checkbox">
           <input type="checkbox" name="summarize" id="youtube-summarize" checked />
@@ -851,10 +829,9 @@ document.addEventListener('DOMContentLoaded', function() {
       </form>
     </div>
 
-    <!-- TAB 3: TASK LIST -->
     <div id="tab-tasks" class="tab-content">
       <h2>📋 任務列表</h2>
-      
+
       <div class="tasks-section">
         <ul id="tasks" style="list-style: none; padding: 0;">
           {% if tasks %}
@@ -870,7 +847,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     {{ task.filename }}
                   </div>
                   <div class="task-metadata">
-                    <div class="task-timestamp">⏰ {{ task.created_at }}</div>
+                    <div class="task-timestamp" data-utc="{{ task.created_at }}">⏰ {{ task.created_at }}</div>
                     <div class="task-size">💾 {{ (task.file_size / 1024 / 1024)|round(2) }} MB</div>
                     <div class="task-duration">⏱️ 
                       {% if task.audio_duration > 0 %}
@@ -884,7 +861,16 @@ document.addEventListener('DOMContentLoaded', function() {
                     </div>
                   </div>
                   <div class="task-status">
-                    進度: <span id="progress-{{ task.id }}">{{ task.progress }}% - {{ task.status }}{% if task.error %} 錯誤: {{ task.error }}{% endif %}</span>
+                    進度: 
+					<span id="progress-{{ task.id }}">
+					  {% if task.status == 'done' %}
+					    ✅ 已完成
+					  {% elif task.status == 'error' %}
+					    <span class="status-error">❌ 失敗{% if task.error %}：{{ task.error }}{% endif %}</span>
+					  {% else %}
+					    {{ task.progress }}% - {{ task.status }}
+					  {% endif %}
+					</span>
                     <div class="progress-bar">
                       <div class="progress-fill" id="bar-{{ task.id }}" style="width: {{ task.progress }}%"></div>
                     </div>
@@ -892,7 +878,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
                 <div class="task-actions">
                   {% if task.status == 'done' %}
-                    <a href="/download/{{ task.id }}?api_key={{ api_key }}" class="btn-download">下載</a>
+                    <a href="/download/{{ task.id }}" class="btn-download">下載</a>
                   {% else %}
                     <button class="btn-download" disabled>下載</button>
                   {% endif %}
@@ -900,7 +886,7 @@ document.addEventListener('DOMContentLoaded', function() {
               </li>
               <script>
                 {% if task.status != 'done' and task.status != 'error' %}
-                  pollStatus({{ task.id }}, '{{ api_key }}');
+                  pollStatus({{ task.id }});
                 {% endif %}
               </script>
             {% endfor %}
@@ -911,8 +897,7 @@ document.addEventListener('DOMContentLoaded', function() {
             </div>
           {% endif %}
         </ul>
-        
-        <!-- Hidden older tasks -->
+
         {% if tasks|length > 10 %}
           <button class="toggle-btn" id="toggle-btn" onclick="toggleHidden()">顯示更多 ({{ tasks|length - 10 }})</button>
           <ul id="hidden-tasks" class="hidden-tasks" style="list-style: none; padding: 0;">
@@ -928,7 +913,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     {{ task.filename }}
                   </div>
                   <div class="task-metadata">
-                    <div class="task-timestamp">⏰ {{ task.created_at }}</div>
+                    <div class="task-timestamp" data-utc="{{ task.created_at }}">⏰ {{ task.created_at }}</div>
                     <div class="task-size">💾 {{ (task.file_size / 1024 / 1024)|round(2) }} MB</div>
                     <div class="task-duration">⏱️ 
                       {% if task.audio_duration > 0 %}
@@ -947,7 +932,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
                 <div class="task-actions">
                   {% if task.status == 'done' %}
-                    <a href="/download/{{ task.id }}?api_key={{ api_key }}" class="btn-download">下載</a>
+                    <a href="/download/{{ task.id }}" class="btn-download">下載</a>
                   {% else %}
                     <button class="btn-download" disabled>下載</button>
                   {% endif %}
@@ -961,6 +946,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
     <div class="footer">
       <p>🔐 金鑰保護 | 僅限授權用戶 | 結果保留 5 天</p>
+      <div class="admin-links">
+        <a href="/admin/cookies">Cookies 更新</a> |
+        <a href="/admin/hash">API Key Hash 產生器</a>
+      </div>
     </div>
   </div>
 </body>

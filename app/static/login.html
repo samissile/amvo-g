@@ -94,7 +94,6 @@
       color: var(--text-dark);
     }
 
-    input[type="text"],
     input[type="password"] {
       width: 100%;
       padding: 12px;
@@ -107,7 +106,6 @@
       transition: border-color 0.3s;
     }
 
-    input[type="text"]:focus,
     input[type="password"]:focus {
       outline: none;
       border-color: var(--primary-green);
@@ -132,10 +130,6 @@
       background: var(--dark-green);
       transform: translateY(-2px);
       box-shadow: 0 4px 12px rgba(45, 134, 89, 0.3);
-    }
-
-    button:active {
-      transform: translateY(0);
     }
 
     .footer {
@@ -200,10 +194,10 @@ function handleLogin(event) {
   const apiKey = formData.get('api_key');
   const errorMsg = document.getElementById('error-message');
   const successMsg = document.getElementById('success-message');
-  
+
   errorMsg.classList.remove('show');
   successMsg.classList.remove('show');
-  
+
   if (!apiKey || apiKey.trim() === '') {
     errorMsg.innerText = '請輸入登入金鑰';
     errorMsg.classList.add('show');
@@ -213,27 +207,19 @@ function handleLogin(event) {
   fetch('/auth', {
     method: 'POST',
     body: formData,
-    headers: { 'Accept': 'application/json' }
+    headers: { 'Accept': 'application/json' },
+    credentials: 'same-origin'
   })
   .then(response => {
-    if (response.redirected) {
-      successMsg.innerText = '登入成功，正在重定向...';
-      successMsg.classList.add('show');
-      setTimeout(() => {
-        window.location.href = response.url;
-      }, 500);
-      return;
-    }
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
+    if (!response.ok) {
       return response.json().then(data => {
-        if (!response.ok) {
-          throw new Error(data.detail || '登入失敗');
-        }
+        throw new Error(data.detail || '登入失敗');
       });
-    } else {
-      throw new Error(`登入失敗 (HTTP ${response.status})`);
     }
+    // login success
+    successMsg.innerText = '登入成功，正在重定向...';
+    successMsg.classList.add('show');
+    setTimeout(() => { window.location.href = '/'; }, 300);
   })
   .catch(error => {
     console.error('Login error:', error);
@@ -245,7 +231,6 @@ function handleLogin(event) {
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-  // Load dark mode preference
   if (localStorage.getItem('darkMode') === 'true') {
     document.documentElement.classList.add('dark-mode');
   }
@@ -269,7 +254,7 @@ document.addEventListener('DOMContentLoaded', function() {
       <div class="form-group">
         <label for="api_key">登入金鑰 (API Key):</label>
         <input 
-          type="text" 
+          type="password" 
           name="api_key" 
           id="api_key" 
           placeholder="輸入你的登入金鑰" 
@@ -281,7 +266,7 @@ document.addEventListener('DOMContentLoaded', function() {
     </form>
 
     <div class="footer">
-      <p>🔐 安全登入 | 金鑰已加密</p>
+      <p>🔐 安全登入 | 金鑰不會顯示在網址或頁面</p>
     </div>
   </div>
 </body>
