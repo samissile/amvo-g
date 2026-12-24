@@ -1,0 +1,13 @@
+steps:
+# Build the Docker image
+- name: 'gcr.io/cloud-builders/docker'
+  args: ['build', '-t', 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA', '.']
+
+# Push the Docker image to Artifact Registry
+images:
+- 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA'
+
+# Fix the logging issue permanently
+options:
+  logging: CLOUD_LOGGING_ONLY
+
