@@ -2,3 +2,12 @@
 .venv/
 __pycache__/
 *.pyc
+
+# JavaScript build and dependency artifacts
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Python build/test artifacts
+.pytest_cache/
+.coverage

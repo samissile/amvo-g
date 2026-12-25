@@ -1,0 +1,241 @@
+"""Durable Firestore jobs and Cloud Tasks dispatch."""
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from typing import Any
+from uuid import uuid4
+
+from google.cloud import tasks_v2
+
+from app.core.config import get_settings
+from app.core.errors import AppError
+from app.core.media_processing import process_job_media
+
+
+JOB_COLLECTION = "jobs"
+IDEMPOTENCY_COLLECTION = "idempotency_keys"
+TERMINAL_STATES = frozenset({"completed", "partially_completed", "failed", "cancelled"})
+ALLOWED_JOB_TYPES = frozenset({"transcription", "transcription_analysis"})
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _settings_value(name: str) -> str:
+    value = getattr(get_settings(), name)
+    if not value:
+        raise AppError("QUEUE_NOT_CONFIGURED", "Cloud Tasks is not configured.", 503)
+    return value
+
+
+def _validate_job_request(media_id: str, job_type: str, analysis_profile: str | None) -> None:
+    if not media_id or len(media_id) > 128:
+        raise AppError("INVALID_MEDIA_ID", "A valid media ID is required.", 400)
+    if job_type not in ALLOWED_JOB_TYPES:
+        raise AppError("INVALID_JOB_TYPE", "The requested job type is not supported.", 400)
+    if analysis_profile and len(analysis_profile) > 100:
+        raise AppError("INVALID_ANALYSIS_PROFILE", "The analysis profile is too long.", 400)
+
+
+def _job_view(document: dict[str, Any]) -> dict[str, Any]:
+    result = dict(document)
+    for key in ("created_at", "updated_at", "started_at", "completed_at"):
+        if result.get(key):
+            result[key] = result[key].isoformat()
+    result.pop("owner_uid", None)
+    result.pop("idempotency_key", None)
+    return result
+
+
+def _find_media(client, owner_uid: str, media_id: str) -> dict[str, Any] | None:
+    snapshot = client.collection("media_assets").document(media_id).get()
+    if not snapshot.exists:
+        return None
+    media = snapshot.to_dict() or {}
+    return media if media.get("owner_uid") == owner_uid and media.get("status") == "ready" else None
+
+
+async def create_job(
+    owner_uid: str,
+    media_id: str,
+    job_type: str,
+    language: str | None,
+    analysis_profile: str | None,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    _validate_job_request(media_id, job_type, analysis_profile)
+    if idempotency_key and len(idempotency_key) > 200:
+        raise AppError("INVALID_IDEMPOTENCY_KEY", "The idempotency key is too long.", 400)
+
+    client = get_firestore_client()
+    now = _now()
+
+    def persist() -> dict[str, Any]:
+        if idempotency_key:
+            idem_id = f"{owner_uid}:{idempotency_key}"
+            idem_ref = client.collection(IDEMPOTENCY_COLLECTION).document(idem_id)
+            idem_snapshot = idem_ref.get()
+            if idem_snapshot.exists:
+                existing_job_id = (idem_snapshot.to_dict() or {}).get("job_id")
+                if existing_job_id:
+                    existing = client.collection(JOB_COLLECTION).document(existing_job_id).get()
+                    if existing.exists:
+                        return {**(existing.to_dict() or {}), "_existing": True}
+
+        media = _find_media(client, owner_uid, media_id)
+        if not media:
+            raise AppError("MEDIA_NOT_FOUND", "A ready media asset owned by the caller is required.", 404)
+
+        job_id = uuid4().hex
+        document = {
+            "job_id": job_id,
+            "owner_uid": owner_uid,
+            "media_id": media_id,
+            "job_type": job_type,
+            "language": language,
+            "analysis_profile": analysis_profile,
+            "status": "queued",
+            "step": "queued",
+            "progress": 0,
+            "retry_count": 0,
+            "error_code": None,
+            "error_message": None,
+            "created_at": now,
+            "updated_at": now,
+            "started_at": None,
+            "completed_at": None,
+            "idempotency_key": idempotency_key,
+        }
+        batch = client.batch()
+        batch.set(client.collection(JOB_COLLECTION).document(job_id), document)
+        if idempotency_key:
+            batch.set(
+                client.collection(IDEMPOTENCY_COLLECTION).document(f"{owner_uid}:{idempotency_key}"),
+                {"owner_uid": owner_uid, "job_id": job_id, "created_at": now},
+            )
+        batch.commit()
+        return document
+
+    document = await asyncio.to_thread(persist)
+    if document.pop("_existing", False):
+        return _job_view(document)
+    if document.get("status") != "queued" or document.get("dispatched_at"):
+        return _job_view(document)
+
+    try:
+        await enqueue_job(document["job_id"])
+        await asyncio.to_thread(
+            client.collection(JOB_COLLECTION).document(document["job_id"]).update,
+            {"status": "dispatched", "step": "waiting_for_worker", "dispatched_at": _now(), "updated_at": _now()},
+        )
+        document.update({"status": "dispatched", "step": "waiting_for_worker"})
+    except AppError:
+        await asyncio.to_thread(
+            client.collection(JOB_COLLECTION).document(document["job_id"]).update,
+            {"status": "failed", "error_code": "QUEUE_DISPATCH_FAILED", "error_message": "The job could not be queued.", "updated_at": _now()},
+        )
+        raise
+    return _job_view(document)
+
+
+async def enqueue_job(job_id: str) -> None:
+    project = _settings_value("firebase_project_id")
+    location = _settings_value("tasks_location")
+    queue = _settings_value("tasks_queue")
+    target_url = _settings_value("worker_service_url")
+    service_account = _settings_value("worker_service_account_email")
+    client = tasks_v2.CloudTasksClient()
+    parent = client.queue_path(project, location, queue)
+    payload = json.dumps({"job_id": job_id}).encode("utf-8")
+    task = {
+        "http_request": {
+            "http_method": tasks_v2.HttpMethod.POST,
+            "url": f"{target_url.rstrip('/')}{get_settings().api_prefix}/internal/jobs/{job_id}/execute",
+            "headers": {"Content-Type": "application/json"},
+            "body": payload,
+            "oidc_token": {"service_account_email": service_account, "audience": target_url},
+        }
+    }
+    try:
+        await asyncio.to_thread(client.create_task, request={"parent": parent, "task": task})
+    except Exception as exc:
+        raise AppError("QUEUE_DISPATCH_FAILED", "Cloud Tasks could not accept the job.", 503, retryable=True) from exc
+
+
+async def get_job_document(owner_uid: str, job_id: str) -> dict[str, Any]:
+    snapshot = await asyncio.to_thread(get_firestore_client().collection(JOB_COLLECTION).document(job_id).get)
+    if not snapshot.exists or (snapshot.to_dict() or {}).get("owner_uid") != owner_uid:
+        raise AppError("JOB_NOT_FOUND", "The job was not found.", 404)
+    return snapshot.to_dict() or {}
+
+
+async def get_job(owner_uid: str, job_id: str) -> dict[str, Any]:
+    document = await get_job_document(owner_uid, job_id)
+    return _job_view(document)
+
+
+async def cancel_job(owner_uid: str, job_id: str) -> dict[str, Any]:
+    client = get_firestore_client()
+    snapshot = await asyncio.to_thread(client.collection(JOB_COLLECTION).document(job_id).get)
+    if not snapshot.exists or (snapshot.to_dict() or {}).get("owner_uid") != owner_uid:
+        raise AppError("JOB_NOT_FOUND", "The job was not found.", 404)
+    document = snapshot.to_dict() or {}
+    if document.get("status") in TERMINAL_STATES:
+        return _job_view(document)
+    await asyncio.to_thread(
+        snapshot.reference.update,
+        {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now()},
+    )
+    document.update({"status": "cancelled", "step": "cancelled", "progress": 100})
+    return _job_view(document)
+
+
+async def execute_job(job_id: str) -> dict[str, Any]:
+    """Claim and prepare the media for transcription."""
+    client = get_firestore_client()
+    reference = client.collection(JOB_COLLECTION).document(job_id)
+    snapshot = await asyncio.to_thread(reference.get)
+    if not snapshot.exists:
+        raise AppError("JOB_NOT_FOUND", "The job was not found.", 404)
+    document = snapshot.to_dict() or {}
+    if document.get("status") == "cancelled":
+        return _job_view(document)
+    if document.get("status") in TERMINAL_STATES:
+        return _job_view(document)
+    await asyncio.to_thread(
+        reference.update,
+        {"status": "processing", "step": "preparing_media", "progress": 5, "started_at": _now(), "updated_at": _now()},
+    )
+    try:
+        result = await process_job_media(job_id)
+    except AppError as exc:
+        if exc.retryable:
+            await asyncio.to_thread(
+                reference.update,
+                {
+                    "status": "dispatched",
+                    "step": "retry_wait",
+                    "retry_count": int(document.get("retry_count", 0)) + 1,
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "updated_at": _now(),
+                },
+            )
+        else:
+            await asyncio.to_thread(
+                reference.update,
+                {
+                    "status": "failed",
+                    "step": "failed",
+                    "progress": 100,
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "completed_at": _now(),
+                    "updated_at": _now(),
+                },
+            )
+        raise
+    document.update(result)
+    return _job_view(document)

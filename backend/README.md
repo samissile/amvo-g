@@ -1,0 +1,70 @@
+# Replacement backend
+
+This directory contains the new application and will replace the legacy `app/` service.
+
+## Local run
+
+```bash
+cd backend
+python -m pip install -r requirements.txt
+hypercorn app.main:app --bind 127.0.0.1:8080 --reload
+```
+
+Endpoints:
+
+- `GET /`
+- `GET /api/v1/health/live`
+- `GET /api/v1/health/ready`
+- `GET /api/v1/me` (Firebase ID token)
+- `POST|GET|DELETE /api/v1/agent-keys` (Firebase ID token)
+- `GET /api/v1/agent/me` (`X-Agent-Key`)
+- `POST /api/v1/media/uploads` (Firebase ID token)
+- `POST /api/v1/media/uploads/{session_id}/confirm` (Firebase ID token)
+- `GET /api/v1/media/{media_id}/download` (Firebase ID token)
+- `POST /api/v1/agent/media/uploads` (`X-Agent-Key`, `media:write`)
+- `POST /api/v1/agent/media/uploads/{session_id}/confirm` (`X-Agent-Key`, `media:write`)
+- `GET /api/v1/agent/media/{media_id}/download` (`X-Agent-Key`, `media:read`)
+- `POST /api/v1/jobs` (Firebase ID token, `Idempotency-Key` recommended)
+- `GET /api/v1/jobs/{job_id}/artifacts/{artifact}` (Firebase ID token)
+- `POST /api/v1/jobs/{job_id}/cancel` (Firebase ID token)
+- `POST /api/v1/agent/jobs` (`X-Agent-Key`, `jobs:write`)
+- `GET /api/v1/agent/jobs/{job_id}/artifacts/{artifact}` (`X-Agent-Key`, `exports:read`)
+- `POST /api/v1/agent/jobs/{job_id}/cancel` (`X-Agent-Key`, `jobs:write`)
+- `POST /api/v1/internal/jobs/{job_id}/execute` (Cloud Tasks OIDC only)
+- `GET /docs`
+
+## Upload flow
+
+1. Request an upload session with `filename`, `content_type`, and `size_bytes`.
+2. Upload the bytes directly to the returned Cloud Storage `upload_url` with the returned `Content-Type`.
+3. Call the session confirmation endpoint.
+4. Use the returned media ID to create a processing job with an `Idempotency-Key`.
+5. Poll the job endpoint or use the future webhook/event API.
+
+Supported artifact names are `transcript`, `transcript-json`, `analysis`, and `analysis-markdown`. Each response contains a short-lived signed URL after the caller's job ownership is verified.
+
+## Frontend
+
+The replacement React/Vite shell lives in `frontend/`. It uses Firebase Email/Password authentication with persistent browser-local sessions; enable that provider in Firebase Authentication and add the frontend domains to Authorized domains. The UI supports account creation, sign-in/out, direct signed uploads with progress, job polling/cancellation/retry, and transcript/analysis artifact views and downloads.
+
+## Deployment checklist
+
+- Build the frontend with its `VITE_*` values configured and deploy `frontend/dist` to Firebase Hosting or another static host. Configure the API origin and ensure backend CORS allows the exact frontend origin.
+- Enable Firebase Email/Password sign-in; configure authorized domains and appropriate account/password policies. The Firebase web config is public client configuration, not a secret.
+- Keep the Cloud Storage bucket private. Configure bucket CORS for the deployed frontend origin and the signed upload/download methods and headers used by the app.
+- Deploy the backend container to Cloud Run with a dedicated service account. Grant only required Firestore, Storage, Cloud Tasks, and URL-signing permissions. Set worker URL, audience, and service-account values consistently.
+- Create the Cloud Tasks queue and configure retry/rate limits. Verify OIDC audience and worker service-account identity.
+- Store `AGENT_API_KEY_PEPPER`, transcription provider credentials, and analysis provider credentials in Secret Manager; inject them as Cloud Run secrets. Never put these in frontend variables.
+- Configure `FIREBASE_PROJECT_ID`, `STORAGE_BUCKET`, `ALLOWED_ORIGINS`, Cloud Tasks settings, and provider endpoints/models for the selected project.
+- Run end-to-end tests for signup/sign-in, upload confirmation, job execution, cancellation, artifact ownership, signed URL expiry, and CORS before launch.
+
+For `transcription_analysis` jobs, configure `ANALYSIS_API_ENDPOINT`, `ANALYSIS_API_KEY`, and `ANALYSIS_MODEL` for an OpenAI-compatible text chat-completions endpoint supporting JSON-object response mode. The worker requests schema-validated JSON and writes private `analysis.json` and `analysis.md` artifacts. Transcript text is treated as untrusted source material, and a configurable character limit bounds provider payload size. Store the analysis key in Secret Manager. Successful analysis jobs end as `completed`.
+
+## Transcription provider
+
+Configure `TRANSCRIPTION_API_ENDPOINT`, `TRANSCRIPTION_API_KEY`, and `TRANSCRIPTION_MODEL` for an OpenAI-compatible chat-completions endpoint that accepts `input_audio`. Keep the API key in Secret Manager. Audio is split into bounded segments before submission; provider errors are retried only when marked transient. Transcript text and JSON are saved as private Cloud Storage objects, not embedded in Firestore. A `transcription` job ends as `completed`; a `transcription_analysis` job runs transcription and analysis and ends as `completed`.
+
+
+Job metadata is stored in Firestore before Cloud Tasks dispatch. The same idempotency key and owner return the existing job instead of creating a duplicate. Cloud Tasks sends an OIDC-authenticated request to the internal callback. The worker downloads the source, validates it with FFprobe, normalizes it with FFmpeg, segments the audio, calls the configured transcription endpoint, and saves transcript artifacts in private Storage.
+
+The worker uses temporary directories that are removed after processing. The Cloud Run service account needs Firestore, Cloud Storage, Cloud Tasks, and URL-signing permissions. Store `AGENT_API_KEY_PEPPER` and `TRANSCRIPTION_API_KEY` in Secret Manager.

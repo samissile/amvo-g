@@ -1,0 +1,68 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    app_name: str
+    environment: str
+    log_level: str
+    api_prefix: str
+    allowed_origins: tuple[str, ...]
+    firebase_project_id: str | None
+    storage_bucket: str | None
+    google_cloud_region: str
+    agent_api_key_pepper: str | None
+    tasks_location: str | None
+    tasks_queue: str | None
+    worker_service_url: str | None
+    worker_service_account_email: str | None
+    transcription_api_endpoint: str | None
+    transcription_api_key: str | None
+    transcription_model: str
+    transcription_segment_seconds: int
+    transcription_max_retries: int
+    analysis_api_endpoint: str | None
+    analysis_api_key: str | None
+    analysis_model: str
+    analysis_max_transcript_chars: int
+
+    @classmethod
+    def from_environment(cls) -> "Settings":
+        origins = tuple(
+            origin.strip()
+            for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+            if origin.strip()
+        )
+        return cls(
+            app_name=os.getenv("APP_NAME", "AMVO AI"),
+            environment=os.getenv("ENVIRONMENT", "development"),
+            log_level=os.getenv("LOG_LEVEL", "INFO"),
+            api_prefix=os.getenv("API_PREFIX", "/api/v1"),
+            allowed_origins=origins,
+            firebase_project_id=os.getenv("FIREBASE_PROJECT_ID"),
+            storage_bucket=os.getenv("STORAGE_BUCKET"),
+            google_cloud_region=os.getenv("GOOGLE_CLOUD_REGION", "asia-east1"),
+            agent_api_key_pepper=os.getenv("AGENT_API_KEY_PEPPER"),
+            tasks_location=os.getenv("TASKS_LOCATION", os.getenv("GOOGLE_CLOUD_REGION", "asia-east1")),
+            tasks_queue=os.getenv("TASKS_QUEUE"),
+            worker_service_url=os.getenv("WORKER_SERVICE_URL"),
+            worker_service_account_email=os.getenv("WORKER_SERVICE_ACCOUNT_EMAIL"),
+            transcription_api_endpoint=os.getenv("TRANSCRIPTION_API_ENDPOINT"),
+            transcription_api_key=os.getenv("TRANSCRIPTION_API_KEY"),
+            transcription_model=os.getenv("TRANSCRIPTION_MODEL", "gemini-2.5-flash"),
+            transcription_segment_seconds=int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "600")),
+            transcription_max_retries=int(os.getenv("TRANSCRIPTION_MAX_RETRIES", "3")),
+            analysis_api_endpoint=os.getenv("ANALYSIS_API_ENDPOINT"),
+            analysis_api_key=os.getenv("ANALYSIS_API_KEY"),
+            analysis_model=os.getenv("ANALYSIS_MODEL", ""),
+            analysis_max_transcript_chars=int(os.getenv("ANALYSIS_MAX_TRANSCRIPT_CHARS", "100000")),
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings.from_environment()

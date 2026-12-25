@@ -1,0 +1,11 @@
+# Backend build context ignores local secrets and generated files.
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.venv/
+.git/
+frontend/
+app/
