@@ -7,7 +7,6 @@ from typing import Any
 from uuid import uuid4
 
 import google.auth
-from google.auth.iam import Signer
 from google.auth.transport.requests import Request
 from google.cloud import storage
 
@@ -18,6 +17,8 @@ from app.core.firestore import get_firestore_client
 
 UPLOAD_SESSION_COLLECTION = "upload_sessions"
 MEDIA_COLLECTION = "media_assets"
+SIGNING_SERVICE_ACCOUNT_EMAIL = "amvo-runner@fluid-acrobat-472604-j1.iam.gserviceaccount.com"
+CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 ALLOWED_CONTENT_TYPES = frozenset(
     {
@@ -47,7 +48,9 @@ def _bucket() -> storage.Bucket:
     bucket_name = get_settings().storage_bucket
     if not bucket_name:
         raise AppError("STORAGE_NOT_CONFIGURED", "Cloud Storage is not configured.", 503)
-    return storage.Client(project=get_settings().firebase_project_id).bucket(bucket_name)
+    credentials, project = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+    client = storage.Client(project=get_settings().firebase_project_id or project, credentials=credentials)
+    return client.bucket(bucket_name)
 
 
 def _safe_filename(filename: str) -> str:
@@ -76,14 +79,6 @@ def _validate_upload_request(filename: str, content_type: str, size_bytes: int) 
     return safe_name, content_type
 
 
-def _signing_credentials() -> tuple[Any, str | None]:
-    credentials, _ = google.auth.default()
-    service_account_email = getattr(credentials, "service_account_email", None)
-    if service_account_email and not hasattr(credentials, "sign_bytes"):
-        credentials = Signer(Request(), credentials, service_account_email)
-    return credentials, service_account_email
-
-
 def _signed_url(blob: storage.Blob, method: str, content_type: str | None = None) -> str:
     kwargs: dict[str, Any] = {
         "version": "v4",
@@ -93,11 +88,14 @@ def _signed_url(blob: storage.Blob, method: str, content_type: str | None = None
     if content_type:
         kwargs["content_type"] = content_type
     try:
-        credentials, service_account_email = _signing_credentials()
-        if service_account_email:
-            kwargs["service_account_email"] = service_account_email
-        kwargs["credentials"] = credentials
-        return blob.generate_signed_url(**kwargs)
+        # Providing both an access token and signer email uses IAM signBlob, not a local key.
+        credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
+        credentials.refresh(Request())
+        return blob.generate_signed_url(
+            service_account_email=SIGNING_SERVICE_ACCOUNT_EMAIL,
+            access_token=credentials.token,
+            **kwargs,
+        )
     except Exception as exc:
         raise AppError(
             "STORAGE_SIGNING_FAILED",
