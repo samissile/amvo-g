@@ -17,7 +17,6 @@ from app.core.firestore import get_firestore_client
 
 UPLOAD_SESSION_COLLECTION = "upload_sessions"
 MEDIA_COLLECTION = "media_assets"
-SIGNING_SERVICE_ACCOUNT_EMAIL = "amvo-runner@fluid-acrobat-472604-j1.iam.gserviceaccount.com"
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 ALLOWED_CONTENT_TYPES = frozenset(
@@ -92,7 +91,7 @@ def _signed_url(blob: storage.Blob, method: str, content_type: str | None = None
         credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
         credentials.refresh(Request())
         return blob.generate_signed_url(
-            service_account_email=SIGNING_SERVICE_ACCOUNT_EMAIL,
+            service_account_email=get_settings().signing_service_account_email,
             access_token=credentials.token,
             **kwargs,
         )

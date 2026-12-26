@@ -7,7 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from google.cloud import tasks_v2
-
+from app.core.firestore import get_firestore_client
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.media_processing import process_job_media

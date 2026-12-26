@@ -14,6 +14,7 @@ class Settings:
     allowed_origins: tuple[str, ...]
     firebase_project_id: str | None
     storage_bucket: str | None
+    signing_service_account_email: str
     google_cloud_region: str
     agent_api_key_pepper: str | None
     tasks_location: str | None
@@ -45,6 +46,10 @@ class Settings:
             allowed_origins=origins,
             firebase_project_id=os.getenv("FIREBASE_PROJECT_ID"),
             storage_bucket=os.getenv("STORAGE_BUCKET"),
+            signing_service_account_email=os.getenv(
+                "SIGNING_SERVICE_ACCOUNT_EMAIL",
+                "amvo-runner@fluid-acrobat-472604-j1.iam.gserviceaccount.com",
+            ),
             google_cloud_region=os.getenv("GOOGLE_CLOUD_REGION", "asia-east1"),
             agent_api_key_pepper=os.getenv("AGENT_API_KEY_PEPPER"),
             tasks_location=os.getenv("TASKS_LOCATION", os.getenv("GOOGLE_CLOUD_REGION", "asia-east1")),

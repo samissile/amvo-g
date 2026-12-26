@@ -33,6 +33,10 @@ Endpoints:
 - `POST /api/v1/internal/jobs/{job_id}/execute` (Cloud Tasks OIDC only)
 - `GET /docs`
 
+## Local regression tests
+
+From `backend/` in the same Python environment used for the local run, install `pytest` with `python -m pip install pytest`, then run `python -m pytest -q`. The tests mock Firestore, Cloud Tasks dispatch, media processing, and signed URL generation; no cloud credentials are needed.
+
 ## Upload flow
 
 1. Request an upload session with `filename`, `content_type`, and `size_bytes`.
@@ -51,7 +55,7 @@ The replacement React/Vite shell lives in `frontend/`. It uses Firebase Email/Pa
 
 - Build the frontend with its `VITE_*` values configured and deploy `frontend/dist` to Firebase Hosting or another static host. Configure the API origin and ensure backend CORS allows the exact frontend origin.
 - Enable Firebase Email/Password sign-in; configure authorized domains and appropriate account/password policies. The Firebase web config is public client configuration, not a secret.
-- Keep the Cloud Storage bucket private. Configure bucket CORS for the deployed frontend origin and the signed upload/download methods and headers used by the app.
+- Keep the Cloud Storage bucket private. Configure bucket CORS for the deployed frontend origin and the signed upload/download methods and headers used by the app. Set `SIGNING_SERVICE_ACCOUNT_EMAIL` to the signed-URL signer when deploying to another project; if unset, it uses `amvo-runner@fluid-acrobat-472604-j1.iam.gserviceaccount.com`. The runtime identity needs `iam.serviceAccounts.signBlob` on that signer.
 - Deploy the backend container to Cloud Run with a dedicated service account. Grant only required Firestore, Storage, Cloud Tasks, and URL-signing permissions. Set worker URL, audience, and service-account values consistently.
 - Create the Cloud Tasks queue and configure retry/rate limits. Verify OIDC audience and worker service-account identity.
 - Store `AGENT_API_KEY_PEPPER`, transcription provider credentials, and analysis provider credentials in Secret Manager; inject them as Cloud Run secrets. Never put these in frontend variables.
