@@ -1,7 +1,15 @@
 steps:
-  # Step 1: Build the Docker image locally
+  # Step 1: Build the replacement backend image using the repository root as context.
+  # The root context is required because backend/Dockerfile copies backend/requirements.txt
+  # and backend/app from the repository.
   - name: 'gcr.io/cloud-builders/docker'
-    args: ['build', '-t', 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA', '.']
+    args:
+    - 'build'
+    - '-f'
+    - 'backend/Dockerfile'
+    - '-t'
+    - 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA'
+    - '.'
 
   # Step 2: Push the Docker image to the registry immediately
   - name: 'gcr.io/cloud-builders/docker'
