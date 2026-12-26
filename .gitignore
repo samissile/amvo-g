@@ -1,4 +1,3 @@
-
 .venv/
 __pycache__/
 *.pyc
@@ -11,3 +10,23 @@ dist/
 # Python build/test artifacts
 .pytest_cache/
 .coverage
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+cookies.txt
+
+# Local data and generated output
+.DS_Store
+/app/db/*
+!/app/db/.gitkeep
+/app/results/*
+!/app/results/.gitkeep
+
