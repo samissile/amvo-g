@@ -13,6 +13,7 @@ class Settings:
     api_prefix: str
     allowed_origins: tuple[str, ...]
     firebase_project_id: str | None
+    firestore_database_id: str | None
     storage_bucket: str | None
     signing_service_account_email: str
     google_cloud_region: str
@@ -45,6 +46,7 @@ class Settings:
             api_prefix=os.getenv("API_PREFIX", "/api/v1"),
             allowed_origins=origins,
             firebase_project_id=os.getenv("FIREBASE_PROJECT_ID"),
+            firestore_database_id=os.getenv("FIRESTORE_DATABASE_ID"),
             storage_bucket=os.getenv("STORAGE_BUCKET"),
             signing_service_account_email=os.getenv(
                 "SIGNING_SERVICE_ACCOUNT_EMAIL",
