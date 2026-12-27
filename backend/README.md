@@ -59,7 +59,7 @@ The replacement React/Vite shell lives in `frontend/`. It uses Firebase Email/Pa
 - Deploy the backend container to Cloud Run with a dedicated service account. Grant only required Firestore, Storage, Cloud Tasks, and URL-signing permissions. Set worker URL, audience, and service-account values consistently.
 - Create the Cloud Tasks queue and configure retry/rate limits. Verify OIDC audience and worker service-account identity.
 - Store `AGENT_API_KEY_PEPPER`, transcription provider credentials, and analysis provider credentials in Secret Manager; inject them as Cloud Run secrets. Never put these in frontend variables.
-- Configure `FIREBASE_PROJECT_ID`, `STORAGE_BUCKET`, `ALLOWED_ORIGINS`, Cloud Tasks settings, and provider endpoints/models for the selected project.
+- Configure `FIREBASE_PROJECT_ID`, `STORAGE_BUCKET`, `ALLOWED_ORIGINS`, Cloud Tasks settings, and provider endpoints/models for the selected project. Set `FIRESTORE_DATABASE_ID` to a Native mode Firestore database when the project's default database cannot be used; leave it unset or empty to keep using `(default)`.
 - Run end-to-end tests for signup/sign-in, upload confirmation, job execution, cancellation, artifact ownership, signed URL expiry, and CORS before launch.
 
 For `transcription_analysis` jobs, configure `ANALYSIS_API_ENDPOINT`, `ANALYSIS_API_KEY`, and `ANALYSIS_MODEL` for an OpenAI-compatible text chat-completions endpoint supporting JSON-object response mode. The worker requests schema-validated JSON and writes private `analysis.json` and `analysis.md` artifacts. Transcript text is treated as untrusted source material, and a configurable character limit bounds provider payload size. Store the analysis key in Secret Manager. Successful analysis jobs end as `completed`.
