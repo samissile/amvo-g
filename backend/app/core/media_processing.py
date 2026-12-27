@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from google.cloud import storage
+from google.cloud import storage, firestore
 
 from app.core.config import get_settings
 from app.core.errors import AppError
@@ -20,6 +20,21 @@ from app.core.analysis import analyze_transcript
 JOB_COLLECTION = "jobs"
 MEDIA_COLLECTION = "media_assets"
 PROCESS_TIMEOUT_SECONDS = 900
+
+
+def _conditional_update(reference, updates: dict[str, Any]) -> dict[str, Any]:
+    transaction = get_firestore_client().transaction()
+
+    @firestore.transactional
+    def apply(transaction):
+        snapshot = reference.get(transaction=transaction)
+        current = snapshot.to_dict() or {}
+        if not snapshot.exists or current.get("status") in {"cancelled", "completed", "partially_completed", "failed"}:
+            return current
+        transaction.update(reference, updates)
+        return {**current, **updates}
+
+    return apply(transaction)
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -89,6 +104,8 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
     if not job_snapshot.exists:
         raise AppError("JOB_NOT_FOUND", "The job was not found.", 404)
     job = job_snapshot.to_dict() or {}
+    if job.get("status") in {"cancelled", "completed", "partially_completed", "failed"}:
+        return {"job_id": job_id, "status": job.get("status")}
     media_snapshot = await asyncio.to_thread(client.collection(MEDIA_COLLECTION).document(job["media_id"]).get)
     if not media_snapshot.exists:
         raise AppError("MEDIA_NOT_FOUND", "The job media was not found.", 404)
@@ -98,34 +115,24 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
 
     result = await prepare_media(job, media)
     now = datetime.now(timezone.utc)
-    await asyncio.to_thread(
-        job_snapshot.reference.update,
-        {
-            "status": "transcribing",
-            "step": "transcribing",
-            "progress": 25,
-            "normalized_object_name": result["normalized_object_name"],
-            "duration_seconds": result["duration_seconds"],
-            "normalized_size_bytes": result["normalized_size_bytes"],
-            "source_format": result["source_format"],
-            "updated_at": now,
-        },
-    )
-    if job.get("status") == "cancelled":
-        return {"job_id": job_id, "status": "cancelled"}
+    updated = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {
+        "status": "transcribing", "step": "transcribing", "progress": 25,
+        "normalized_object_name": result["normalized_object_name"],
+        "duration_seconds": result["duration_seconds"],
+        "normalized_size_bytes": result["normalized_size_bytes"],
+        "source_format": result["source_format"], "updated_at": now,
+    })
+    if updated.get("status") != "transcribing":
+        return {"job_id": job_id, "status": updated.get("status")}
 
     bucket = storage.Client(project=get_settings().firebase_project_id).bucket(get_settings().storage_bucket)
     def update_progress(current: int, total: int) -> None:
-        job_snapshot.reference.update(
-            {
-                "status": "transcribing",
-                "step": "transcribing",
-                "progress": 25 + int((current / total) * 50),
-                "current_segment": current,
-                "total_segments": total,
-                "updated_at": datetime.now(timezone.utc),
-            }
-        )
+        _conditional_update(job_snapshot.reference, {
+            "status": "transcribing", "step": "transcribing",
+            "progress": 25 + int((current / total) * 50),
+            "current_segment": current, "total_segments": total,
+            "updated_at": datetime.now(timezone.utc),
+        })
 
     with tempfile.TemporaryDirectory(prefix=f"amvo-transcribe-{job_id}-") as temp_dir:
         normalized_path = Path(temp_dir) / "normalized.mp3"
@@ -152,10 +159,9 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
         analysis_markdown_object = None
         analysis_result = None
         if job.get("job_type") == "transcription_analysis":
-            await asyncio.to_thread(
-                job_snapshot.reference.update,
-                {"status": "analyzing", "step": "analyzing", "progress": 80, "updated_at": datetime.now(timezone.utc)},
-            )
+            analysis_state = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {"status": "analyzing", "step": "analyzing", "progress": 80, "updated_at": datetime.now(timezone.utc)})
+            if analysis_state.get("status") != "analyzing":
+                return {"job_id": job_id, "status": analysis_state.get("status")}
             analysis_result = await analyze_transcript(transcript, job.get("analysis_profile"))
             analysis_path = Path(temp_dir) / "analysis.json"
             markdown_path = Path(temp_dir) / "analysis.md"
@@ -175,22 +181,16 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
 
     completed_at = datetime.now(timezone.utc)
     status = "completed"
-    await asyncio.to_thread(
-        job_snapshot.reference.update,
-        {
-            "status": status,
-            "step": "completed",
-            "progress": 100,
-            "transcript_text_object": text_object,
-            "transcript_json_object": json_object,
-            "transcript_segment_count": segment_count,
-            "analysis_object": analysis_object,
-            "analysis_markdown_object": analysis_markdown_object,
-            "analysis_summary": analysis_result["summary"][:1000] if analysis_result else None,
-            "completed_at": completed_at,
-            "updated_at": completed_at,
-        },
-    )
+    completed = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {
+        "status": status, "step": "completed", "progress": 100,
+        "transcript_text_object": text_object, "transcript_json_object": json_object,
+        "transcript_segment_count": segment_count, "analysis_object": analysis_object,
+        "analysis_markdown_object": analysis_markdown_object,
+        "analysis_summary": analysis_result["summary"][:1000] if analysis_result else None,
+        "completed_at": completed_at, "updated_at": completed_at,
+    })
+    if completed.get("status") != "completed":
+        return {"job_id": job_id, "status": completed.get("status")}
     return {
         "job_id": job_id,
         "status": status,

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from google.cloud import tasks_v2
+from google.cloud import tasks_v2, firestore
 from app.core.firestore import get_firestore_client
 from app.core.config import get_settings
 from app.core.errors import AppError
@@ -21,6 +21,25 @@ ALLOWED_JOB_TYPES = frozenset({"transcription", "transcription_analysis"})
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _conditional_update(reference, updates: dict[str, Any], *, allowed_terminal: bool = False) -> dict[str, Any]:
+    """Atomically update a job unless it has already been cancelled/terminated."""
+    client = get_firestore_client()
+    transaction = client.transaction()
+
+    @firestore.transactional
+    def apply(transaction):
+        snapshot = reference.get(transaction=transaction)
+        current = snapshot.to_dict() or {}
+        if not snapshot.exists or current.get("status") == "cancelled":
+            return current
+        if current.get("status") in TERMINAL_STATES and not allowed_terminal:
+            return current
+        transaction.update(reference, updates)
+        return {**current, **updates}
+
+    return apply(transaction)
 
 
 def _settings_value(name: str) -> str:
@@ -126,16 +145,13 @@ async def create_job(
 
     try:
         await enqueue_job(document["job_id"])
-        await asyncio.to_thread(
-            client.collection(JOB_COLLECTION).document(document["job_id"]).update,
-            {"status": "dispatched", "step": "waiting_for_worker", "dispatched_at": _now(), "updated_at": _now()},
-        )
-        document.update({"status": "dispatched", "step": "waiting_for_worker"})
+        current = await asyncio.to_thread(_conditional_update, client.collection(JOB_COLLECTION).document(document["job_id"]), {"status": "dispatched", "step": "waiting_for_worker", "dispatched_at": _now(), "updated_at": _now()})
+        document.update(current)
     except AppError:
-        await asyncio.to_thread(
-            client.collection(JOB_COLLECTION).document(document["job_id"]).update,
-            {"status": "failed", "error_code": "QUEUE_DISPATCH_FAILED", "error_message": "The job could not be queued.", "updated_at": _now()},
-        )
+        await asyncio.to_thread(_conditional_update, client.collection(JOB_COLLECTION).document(document["job_id"]), {"status": "failed", "step": "failed", "error_code": "QUEUE_DISPATCH_FAILED", "error_message": "The job could not be queued.", "completed_at": _now(), "updated_at": _now()})
+        latest = await get_job_document(owner_uid, document["job_id"])
+        if latest.get("status") == "cancelled":
+            return _job_view(latest)
         raise
     return _job_view(document)
 
@@ -184,12 +200,8 @@ async def cancel_job(owner_uid: str, job_id: str) -> dict[str, Any]:
     document = snapshot.to_dict() or {}
     if document.get("status") in TERMINAL_STATES:
         return _job_view(document)
-    await asyncio.to_thread(
-        snapshot.reference.update,
-        {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now()},
-    )
-    document.update({"status": "cancelled", "step": "cancelled", "progress": 100})
-    return _job_view(document)
+    latest = await asyncio.to_thread(_conditional_update, snapshot.reference, {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now()}, allowed_terminal=False)
+    return _job_view(latest)
 
 
 async def execute_job(job_id: str) -> dict[str, Any]:
@@ -204,38 +216,20 @@ async def execute_job(job_id: str) -> dict[str, Any]:
         return _job_view(document)
     if document.get("status") in TERMINAL_STATES:
         return _job_view(document)
-    await asyncio.to_thread(
-        reference.update,
-        {"status": "processing", "step": "preparing_media", "progress": 5, "started_at": _now(), "updated_at": _now()},
-    )
+    claimed = await asyncio.to_thread(_conditional_update, reference, {"status": "processing", "step": "preparing_media", "progress": 5, "started_at": _now(), "updated_at": _now()})
+    if claimed.get("status") != "processing":
+        return _job_view(claimed)
     try:
         result = await process_job_media(job_id)
     except AppError as exc:
         if exc.retryable:
-            await asyncio.to_thread(
-                reference.update,
-                {
-                    "status": "dispatched",
-                    "step": "retry_wait",
-                    "retry_count": int(document.get("retry_count", 0)) + 1,
-                    "error_code": exc.code,
-                    "error_message": exc.message,
-                    "updated_at": _now(),
-                },
-            )
+            latest = await asyncio.to_thread(_conditional_update, reference, {"status": "dispatched", "step": "retry_wait", "retry_count": int(document.get("retry_count", 0)) + 1, "error_code": exc.code, "error_message": exc.message, "updated_at": _now()})
+            if latest.get("status") == "cancelled":
+                return _job_view(latest)
         else:
-            await asyncio.to_thread(
-                reference.update,
-                {
-                    "status": "failed",
-                    "step": "failed",
-                    "progress": 100,
-                    "error_code": exc.code,
-                    "error_message": exc.message,
-                    "completed_at": _now(),
-                    "updated_at": _now(),
-                },
-            )
+            latest = await asyncio.to_thread(_conditional_update, reference, {"status": "failed", "step": "failed", "progress": 100, "error_code": exc.code, "error_message": exc.message, "completed_at": _now(), "updated_at": _now()})
+            if latest.get("status") == "cancelled":
+                return _job_view(latest)
         raise
     document.update(result)
     return _job_view(document)
