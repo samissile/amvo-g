@@ -24,7 +24,9 @@ MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_QUALITY_REPROCESS_ATTEMPTS = 2
 MIN_RECOVERY_SEGMENT_SECONDS = 30
 MAX_RECOVERY_SPLIT_DEPTH = 8
+DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS = 30
 OUTPUT_LIMIT_FINISH_REASONS = frozenset({"MAX_TOKENS", "LENGTH", "length"})
+SEGMENT_TIMEOUT_CODE = "TRANSCRIPTION_SEGMENT_TIMEOUT"
 
 
 def check_transcript_quality(text: str, duration_seconds: float | None = None) -> list[dict[str, str]]:
@@ -64,6 +66,62 @@ def _quality_retry_prompt(custom_prompt: str | None) -> str:
     )
 
 
+def _segment_timeout_seconds() -> float:
+    timeout_seconds = float(getattr(get_settings(), "transcription_segment_timeout_seconds", DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS))
+    if timeout_seconds <= 0:
+        raise AppError("INVALID_TRANSCRIPTION_CONFIG", "Transcription segment timeout must be positive.", 500)
+    return timeout_seconds
+
+
+def _timeout_error() -> AppError:
+    timeout_seconds = _segment_timeout_seconds()
+    return AppError(
+        SEGMENT_TIMEOUT_CODE,
+        f"A transcription segment exceeded the {timeout_seconds:g}-second time limit.",
+        504,
+        retryable=False,
+        details={"timeout_seconds": timeout_seconds},
+    )
+
+
+def _request_timeout(deadline: float | None) -> float:
+    if deadline is None:
+        return _segment_timeout_seconds()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _timeout_error()
+    return remaining
+
+
+def _is_timeout_reason(reason: Any) -> bool:
+    if isinstance(reason, TimeoutError):
+        return True
+    return "timed out" in str(reason).lower()
+
+
+def _raise_if_deadline_exceeded(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _timeout_error()
+
+
+def _skipped_segment_text(segment_number: int, timeout_seconds: float) -> str:
+    return (
+        f"[Segment {segment_number} skipped: transcription exceeded the "
+        f"{timeout_seconds:g}-second time limit.]"
+    )
+
+
+def _skipped_segment_warning(timeout_seconds: float) -> dict[str, str]:
+    return {
+        "code": "segment_timeout",
+        "severity": "warning",
+        "message": (
+            f"This segment exceeded the {timeout_seconds:g}-second transcription "
+            "time limit and was skipped."
+        ),
+    }
+
+
 def _raise_if_output_limited(finish_reason: str | None) -> None:
     if finish_reason in OUTPUT_LIMIT_FINISH_REASONS:
         raise AppError(
@@ -74,7 +132,7 @@ def _raise_if_output_limited(finish_reason: str | None) -> None:
         )
 
 
-def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: str | None = None, deadline: float | None = None) -> str:
     settings = get_settings()
     if not settings.gemini_api_key:
         raise AppError("GEMINI_NOT_CONFIGURED", "The official Gemini transcription API is not configured.", 503)
@@ -87,15 +145,21 @@ def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: st
     ]}], "generationConfig": {"temperature": 0}}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_transcription_model}:generateContent?key={settings.gemini_api_key}"
     request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    timeout = _request_timeout(deadline)
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise AppError("TRANSCRIPTION_RESPONSE_TOO_LARGE", "The transcription response exceeded the allowed size.", 502)
             data: dict[str, Any] = json.loads(raw.decode("utf-8"))
+        _raise_if_deadline_exceeded(deadline)
     except urllib.error.HTTPError as exc:
         raise AppError("TRANSCRIPTION_PROVIDER_ERROR", "The Gemini transcription provider rejected the request.", 502, retryable=exc.code >= 500 or exc.code == 429, details={"provider_status": exc.code}) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except TimeoutError as exc:
+        raise _timeout_error() from exc
+    except urllib.error.URLError as exc:
+        if _is_timeout_reason(exc.reason):
+            raise _timeout_error() from exc
         raise AppError("TRANSCRIPTION_PROVIDER_UNAVAILABLE", "The Gemini transcription provider could not be reached.", 503, retryable=True) from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini transcription provider returned an invalid response.", 502) from exc
@@ -114,7 +178,7 @@ def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: st
     return text.strip()
 
 
-def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_prompt: str | None = None, deadline: float | None = None) -> str:
     settings = get_settings()
     if not settings.transcription_api_endpoint or not settings.transcription_api_key:
         raise AppError(
@@ -146,15 +210,21 @@ def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_
         },
         method="POST",
     )
+    timeout = _request_timeout(deadline)
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise AppError("TRANSCRIPTION_RESPONSE_TOO_LARGE", "The transcription response exceeded the allowed size.", 502)
             data: dict[str, Any] = json.loads(raw.decode("utf-8"))
+        _raise_if_deadline_exceeded(deadline)
     except urllib.error.HTTPError as exc:
         raise AppError("TRANSCRIPTION_PROVIDER_ERROR", "The transcription provider rejected the request.", 502, retryable=exc.code >= 500 or exc.code == 429, details={"provider_status": exc.code}) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except TimeoutError as exc:
+        raise _timeout_error() from exc
+    except urllib.error.URLError as exc:
+        if _is_timeout_reason(exc.reason):
+            raise _timeout_error() from exc
         raise AppError("TRANSCRIPTION_PROVIDER_UNAVAILABLE", "The transcription provider could not be reached.", 503, retryable=True) from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The transcription provider returned an invalid response.", 502) from exc
@@ -173,32 +243,37 @@ def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_
         raise AppError("TRANSCRIPTION_EMPTY", "The transcription provider returned an empty transcript.", 502, retryable=True)
     return text.strip()
 
-def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: str | None = None, deadline: float | None = None) -> str:
     settings = get_settings()
     if settings.gemini_api_key:
         try:
-            return _transcribe_gemini(audio_path, language, custom_prompt)
+            return _transcribe_gemini(audio_path, language, custom_prompt, deadline=deadline)
         except AppError as exc:
             # Output-limit failures need a shorter audio slice, not the same clip on the fallback provider.
-            if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT":
+            if exc.code in {"TRANSCRIPTION_OUTPUT_LIMIT", SEGMENT_TIMEOUT_CODE}:
                 raise
             # Retain the existing compatible provider as an operational fallback.
             if not settings.transcription_api_endpoint or not settings.transcription_api_key:
                 raise
+            _raise_if_deadline_exceeded(deadline)
     if settings.transcription_api_endpoint and settings.transcription_api_key:
-        return _transcribe_segment_fallback(audio_path, language, custom_prompt)
+        return _transcribe_segment_fallback(audio_path, language, custom_prompt, deadline=deadline)
     raise AppError("TRANSCRIPTION_NOT_CONFIGURED", "Configure GEMINI_API_KEY or a fallback transcription endpoint and key.", 503)
 
 
-def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prompt: str | None = None, deadline: float | None = None) -> str:
     attempts = max(1, get_settings().transcription_max_retries)
     for attempt in range(attempts):
         try:
-            return _transcribe_segment(audio_path, language, custom_prompt)
+            _raise_if_deadline_exceeded(deadline)
+            return _transcribe_segment(audio_path, language, custom_prompt, deadline=deadline)
         except AppError as exc:
-            if not exc.retryable or attempt + 1 == attempts:
+            if exc.code == SEGMENT_TIMEOUT_CODE or not exc.retryable or attempt + 1 == attempts:
                 raise
-            time.sleep(min(20, 2 ** attempt) + random.uniform(0, 0.5))
+            sleep_for = min(20, 2 ** attempt) + random.uniform(0, 0.5)
+            if deadline is not None and time.monotonic() + sleep_for >= deadline:
+                raise _timeout_error() from exc
+            time.sleep(sleep_for)
     raise AppError("TRANSCRIPTION_FAILED", "Transcription failed after retries.", 502)
 
 
@@ -225,14 +300,16 @@ def _transcribe_checked_segment(
     duration_seconds: float,
     language: str | None,
     custom_prompt: str | None,
+    deadline: float | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
-    chunk = _transcribe_with_retries(audio_path, language, custom_prompt)
+    chunk = _transcribe_with_retries(audio_path, language, custom_prompt, deadline=deadline)
     warnings = check_transcript_quality(chunk, duration_seconds)
     retry_prompt = _quality_retry_prompt(custom_prompt)
     for _ in range(MAX_QUALITY_REPROCESS_ATTEMPTS):
         if not warnings:
             break
-        chunk = _transcribe_with_retries(audio_path, language, retry_prompt)
+        _raise_if_deadline_exceeded(deadline)
+        chunk = _transcribe_with_retries(audio_path, language, retry_prompt, deadline=deadline)
         warnings = check_transcript_quality(chunk, duration_seconds)
     return chunk, warnings
 
@@ -246,16 +323,20 @@ def _transcribe_audio_range(
     segment_name: str,
     depth: int = 0,
     already_extracted: bool = False,
+    deadline: float | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     segment = normalized_path.parent / segment_name
     if not already_extracted:
         _extract_audio_segment(normalized_path, start, duration_seconds, segment)
     try:
-        chunk, warnings = _transcribe_checked_segment(segment, duration_seconds, language, custom_prompt)
+        chunk, warnings = _transcribe_checked_segment(segment, duration_seconds, language, custom_prompt, deadline=deadline)
     except AppError as exc:
+        if exc.code == SEGMENT_TIMEOUT_CODE:
+            raise
         if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT" and _can_split_segment(duration_seconds, depth):
+            _raise_if_deadline_exceeded(deadline)
             return _split_and_transcribe_range(
-                normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth
+                normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth, deadline
             )
         if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT":
             raise AppError(
@@ -267,8 +348,9 @@ def _transcribe_audio_range(
         raise
 
     if _has_repetition_loop(warnings) and _can_split_segment(duration_seconds, depth):
+        _raise_if_deadline_exceeded(deadline)
         return _split_and_transcribe_range(
-            normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth
+            normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth, deadline
         )
     if _has_repetition_loop(warnings):
         raise AppError(
@@ -287,6 +369,7 @@ def _split_and_transcribe_range(
     custom_prompt: str | None,
     segment_name: str,
     depth: int,
+    deadline: float | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     first_duration = duration_seconds / 2
     second_duration = duration_seconds - first_duration
@@ -299,6 +382,7 @@ def _split_and_transcribe_range(
         custom_prompt,
         f"{stem}-d{depth + 1}-a.mp3",
         depth + 1,
+        deadline=deadline,
     )
     second_text, second_warnings = _transcribe_audio_range(
         normalized_path,
@@ -308,6 +392,7 @@ def _split_and_transcribe_range(
         custom_prompt,
         f"{stem}-d{depth + 1}-b.mp3",
         depth + 1,
+        deadline=deadline,
     )
     return f"{first_text}\n{second_text}".strip(), first_warnings + second_warnings
 
@@ -326,6 +411,7 @@ def _transcribe_file(
 ) -> tuple[str, int]:
     settings = get_settings()
     segment_seconds = settings.transcription_segment_seconds
+    timeout_seconds = _segment_timeout_seconds()
     if segment_seconds < 60 or segment_seconds > 1800:
         raise AppError("INVALID_TRANSCRIPTION_CONFIG", "Transcription segment length must be 60-1800 seconds.", 500)
     count = max(1, int((duration_seconds + segment_seconds - 1) // segment_seconds))
@@ -347,15 +433,29 @@ def _transcribe_file(
         _extract_audio_segment(normalized_path, start, segment_duration, normalized_path.parent / segment_name)
         if progress_callback:
             progress_callback(index + 1, count)
-        chunk, segment_warnings = _transcribe_audio_range(
-            normalized_path,
-            start,
-            segment_duration,
-            language,
-            custom_prompt,
-            segment_name,
-            already_extracted=True,
-        )
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            chunk, segment_warnings = _transcribe_audio_range(
+                normalized_path,
+                start,
+                segment_duration,
+                language,
+                custom_prompt,
+                segment_name,
+                already_extracted=True,
+                deadline=deadline,
+            )
+        except AppError as exc:
+            if exc.code != SEGMENT_TIMEOUT_CODE:
+                raise
+            logger.warning(
+                "Transcription segment timed out job_id=%s segment=%s total=%s",
+                job_id,
+                index + 1,
+                count,
+            )
+            chunk = _skipped_segment_text(index + 1, timeout_seconds)
+            segment_warnings = [_skipped_segment_warning(timeout_seconds)]
         chunks.append(chunk)
         if quality_callback:
             quality_callback(index + 1, segment_warnings)

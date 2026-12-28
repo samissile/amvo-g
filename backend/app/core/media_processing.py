@@ -302,7 +302,13 @@ async def _process_claimed_job(
         analysis_object = None
         analysis_markdown_object = None
         analysis_result = None
-        if job.get("job_type") == "transcription_analysis":
+        skipped_segments = {
+            warning.get("segment")
+            for warning in quality_warnings
+            if warning.get("code") == "segment_timeout"
+        }
+        all_segments_skipped = bool(segment_count) and len(skipped_segments) >= segment_count
+        if job.get("job_type") == "transcription_analysis" and transcript.strip() and not all_segments_skipped:
             analysis_state = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {"status": "analyzing", "step": "analyzing", "progress": 80, "updated_at": datetime.now(timezone.utc)})
             if analysis_state.get("status") != "analyzing":
                 return {"job_id": job_id, "status": analysis_state.get("status")}
@@ -321,9 +327,10 @@ async def _process_claimed_job(
             await asyncio.to_thread(bucket.blob(analysis_markdown_object).upload_from_filename, str(markdown_path), content_type="text/markdown; charset=utf-8")
 
     completed_at = datetime.now(timezone.utc)
-    status = "completed"
+    skipped_timeout = any(warning.get("code") == "segment_timeout" for warning in quality_warnings)
+    status = "partially_completed" if skipped_timeout else "completed"
     completed = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {
-        "status": status, "step": "completed", "progress": 100,
+        "status": status, "step": status, "progress": 100,
         "transcript_text_object": text_object, "transcript_json_object": json_object,
         "transcript_segment_count": segment_count, "transcript_quality_warnings": quality_warnings, "analysis_object": analysis_object,
         "analysis_markdown_object": analysis_markdown_object,
@@ -331,7 +338,7 @@ async def _process_claimed_job(
         "completed_at": completed_at, "updated_at": completed_at,
         "lease_id": None, "lease_expires_at": None, "heartbeat_at": None,
     })
-    if completed.get("status") != "completed":
+    if completed.get("status") != status:
         return {"job_id": job_id, "status": completed.get("status")}
     return {
         "job_id": job_id,

@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,7 @@ GENUINE_REPETITION = "好，好，好。我哋繼續。拍手，拍手。"
 def _settings(**overrides):
     values = {
         "transcription_segment_seconds": 300,
+        "transcription_segment_timeout_seconds": 30,
         "transcription_max_retries": 1,
         "gemini_api_key": "test-gemini-key",
         "gemini_transcription_model": "gemini-2.5-flash",
@@ -80,6 +82,8 @@ def test_default_transcription_segment_seconds_is_halved(monkeypatch):
     assert Settings.from_environment().transcription_segment_seconds == 300
     sample = Path(__file__).resolve().parents[1] / "env.sample"
     assert "TRANSCRIPTION_SEGMENT_SECONDS=300" in sample.read_text(encoding="utf-8")
+    assert Settings.from_environment().transcription_segment_timeout_seconds == 30
+    assert "TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS=30" in sample.read_text(encoding="utf-8")
     get_settings.cache_clear()
 
 
@@ -94,7 +98,7 @@ def test_looping_segment_is_split_and_not_saved(tmp_path):
     extracted: dict[str, dict[str, float]] = {}
     transcribed: list[tuple[str, float]] = []
 
-    def fake_transcribe(audio_path, language, custom_prompt=None):
+    def fake_transcribe(audio_path, language, custom_prompt=None, deadline=None):
         duration = extracted[audio_path.name]["duration"]
         transcribed.append((audio_path.name, duration))
         if duration >= 300:
@@ -128,7 +132,7 @@ def test_output_token_limit_retries_segment_in_smaller_pieces(tmp_path):
     normalized = _write_normalized(tmp_path)
     extracted: dict[str, dict[str, float]] = {}
 
-    def fake_transcribe(audio_path, language, custom_prompt=None):
+    def fake_transcribe(audio_path, language, custom_prompt=None, deadline=None):
         duration = extracted[audio_path.name]["duration"]
         if duration >= 300:
             raise AppError(
@@ -240,7 +244,7 @@ def test_retry_resumes_from_next_unfinished_segment(tmp_path):
     transcribed: list[str] = []
     finished: list[int] = []
 
-    def fake_transcribe(audio_path, language, custom_prompt=None):
+    def fake_transcribe(audio_path, language, custom_prompt=None, deadline=None):
         transcribed.append(audio_path.name)
         return GOOD_SECOND_HALF
 
@@ -264,3 +268,156 @@ def test_retry_resumes_from_next_unfinished_segment(tmp_path):
     assert extracted["segment-0001.mp3"] == {"start": 300.0, "duration": 300.0}
     assert transcribed == ["segment-0001.mp3"]
     assert finished == [2]
+
+
+def _gemini_response(text: str):
+    payload = {
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [{"text": text}]},
+        }]
+    }
+    response = MagicMock()
+    response.read.return_value = json.dumps(payload).encode("utf-8")
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+    return response
+
+
+def test_slow_segment_timeout_skips_to_next_segment(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+    persisted: list[tuple[int, str, list[dict[str, str]]]] = []
+    warnings_seen: list[tuple[int, list[dict[str, str]]]] = []
+    timeouts: list[float] = []
+    calls = {"count": 0}
+
+    def fake_urlopen(request, timeout=None):
+        calls["count"] += 1
+        timeouts.append(timeout)
+        if calls["count"] == 1:
+            time.sleep(0.08)
+            return _gemini_response(GOOD_FIRST_HALF)
+        return _gemini_response(GOOD_SECOND_HALF)
+
+    with (
+        patch.object(
+            transcription,
+            "get_settings",
+            return_value=_settings(transcription_segment_timeout_seconds=0.05, transcription_max_retries=3),
+        ),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription.urllib.request, "urlopen", side_effect=fake_urlopen),
+    ):
+        text, count = transcription._transcribe_file(
+            normalized,
+            600,
+            None,
+            job_id="job-timeout",
+            quality_callback=lambda current, warnings: warnings_seen.append((current, warnings)),
+            segment_complete_callback=lambda current, chunk, warnings: persisted.append((current, chunk, warnings)),
+        )
+
+    skipped = transcription._skipped_segment_text(1, 0.05)
+    assert count == 2
+    assert skipped in text
+    assert GOOD_FIRST_HALF not in text
+    assert GOOD_SECOND_HALF in text
+    assert calls["count"] == 2
+    assert timeouts[0] <= 0.05
+    assert persisted[0][0] == 1
+    assert persisted[0][1] == skipped
+    assert persisted[0][2][0]["code"] == "segment_timeout"
+    assert persisted[1][1] == GOOD_SECOND_HALF
+    assert warnings_seen[0][0] == 1
+    assert warnings_seen[0][1][0]["code"] == "segment_timeout"
+    assert "segment-0001.mp3" in extracted
+
+
+def test_gemini_http_timeout_uses_remaining_segment_budget(tmp_path):
+    audio_path = tmp_path / "segment.mp3"
+    audio_path.write_bytes(b"audio")
+    captured: dict[str, float] = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["timeout"] = timeout
+        return _gemini_response(GOOD_FIRST_HALF)
+
+    deadline = time.monotonic() + 4.5
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.urllib.request, "urlopen", side_effect=fake_urlopen),
+    ):
+        text = transcription._transcribe_gemini(audio_path, None, deadline=deadline)
+
+    assert text == GOOD_FIRST_HALF
+    assert 0 < captured["timeout"] <= 4.5
+
+
+def test_segment_timeout_does_not_retry_or_fall_back(tmp_path):
+    audio_path = tmp_path / "segment.mp3"
+    audio_path.write_bytes(b"audio")
+    with (
+        patch.object(
+            transcription,
+            "get_settings",
+            return_value=_settings(
+                transcription_max_retries=3,
+                transcription_api_endpoint="https://provider.example/v1/chat/completions",
+                transcription_api_key="fallback-key",
+            ),
+        ),
+        patch.object(transcription.urllib.request, "urlopen", side_effect=TimeoutError("timed out")) as urlopen,
+        patch.object(transcription.time, "sleep") as sleeper,
+        pytest.raises(AppError) as error,
+    ):
+        transcription._transcribe_with_retries(audio_path, None, deadline=time.monotonic() + 1)
+
+    assert error.value.code == "TRANSCRIPTION_SEGMENT_TIMEOUT"
+    assert urlopen.call_count == 1
+    sleeper.assert_not_called()
+
+
+def test_resume_does_not_rerun_persisted_timed_out_segment(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+    skipped = transcription._skipped_segment_text(1, 30)
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", return_value=GOOD_SECOND_HALF),
+    ):
+        text, count = transcription._transcribe_file(
+            normalized,
+            600,
+            None,
+            completed_chunks={0: skipped},
+        )
+
+    assert count == 2
+    assert text == f"{skipped}\n\n{GOOD_SECOND_HALF}"
+    assert "segment-0000.mp3" not in extracted
+    assert extracted["segment-0001.mp3"] == {"start": 300.0, "duration": 300.0}
+
+
+def test_all_segments_timed_out_still_returns_transcript_placeholders(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+
+    with (
+        patch.object(
+            transcription,
+            "get_settings",
+            return_value=_settings(transcription_segment_timeout_seconds=0.05),
+        ),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription.urllib.request, "urlopen", side_effect=TimeoutError("timed out")),
+    ):
+        text, count = transcription._transcribe_file(normalized, 600, None, job_id="job-all-timeout")
+
+    assert count == 2
+    assert transcription._skipped_segment_text(1, 0.05) in text
+    assert transcription._skipped_segment_text(2, 0.05) in text
+    assert "segment-0000.mp3" in extracted
+    assert "segment-0001.mp3" in extracted
