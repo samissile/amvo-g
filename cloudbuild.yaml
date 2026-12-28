@@ -27,6 +27,43 @@ steps:
     - '--region'
     - 'asia-east1'
 
+  # Step 4: Build the production frontend. Vite embeds these public client values
+  # at build time. They match the live Firebase Hosting bundle and must not fall
+  # back to the local default http://localhost:8080/api/v1.
+  - name: 'node:22'
+    dir: 'frontend'
+    entrypoint: 'bash'
+    env:
+      - 'VITE_API_BASE_URL=https://amvo-192366523185.asia-east1.run.app/api/v1'
+      - 'VITE_FIREBASE_API_KEY=AIzaSyCHvc0Ec8aKhZ3XG6C9fxXTmZ5RGjtM6uY'
+      - 'VITE_FIREBASE_AUTH_DOMAIN=fluid-acrobat-472604-j1.firebaseapp.com'
+      - 'VITE_FIREBASE_PROJECT_ID=fluid-acrobat-472604-j1'
+      - 'VITE_FIREBASE_STORAGE_BUCKET=fluid-acrobat-472604-j1.firebasestorage.app'
+      - 'VITE_FIREBASE_APP_ID=1:192366523185:web:1b3987e529b410b679b610'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        npm ci
+        npm run build
+        if grep -R --quiet 'localhost:8080' dist; then
+          echo 'Production frontend build still contains localhost:8080' >&2
+          exit 1
+        fi
+        grep -R --quiet 'https://amvo-192366523185.asia-east1.run.app/api/v1' dist
+
+  # Step 5: Deploy frontend/dist to Firebase Hosting.
+  # The Firebase CLI uses Application Default Credentials from the Cloud Build
+  # runtime service account. No service-account JSON is stored in the repository.
+  - name: 'us-docker.pkg.dev/firebase-cli/us/firebase'
+    dir: 'frontend'
+    args:
+      - 'deploy'
+      - '--only'
+      - 'hosting'
+      - '--project'
+      - 'fluid-acrobat-472604-j1'
+      - '--non-interactive'
+
 options:
   logging: CLOUD_LOGGING_ONLY
-
