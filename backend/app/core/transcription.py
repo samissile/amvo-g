@@ -19,7 +19,7 @@ MAX_SEGMENTS = 300
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 
-def _transcribe_segment(audio_path: Path, language: str | None) -> str:
+def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
     settings = get_settings()
     if not settings.transcription_api_endpoint or not settings.transcription_api_key:
         raise AppError(
@@ -29,7 +29,7 @@ def _transcribe_segment(audio_path: Path, language: str | None) -> str:
         )
 
     audio = base64.b64encode(audio_path.read_bytes()).decode("ascii")
-    instruction = "Transcribe the provided audio verbatim. Return only the transcript text."
+    instruction = custom_prompt.strip() if custom_prompt and custom_prompt.strip() else "Transcribe the provided audio verbatim. Return only the transcript text."
     if language:
         instruction += f" The expected language is {language}."
     payload = {
@@ -73,11 +73,11 @@ def _transcribe_segment(audio_path: Path, language: str | None) -> str:
     return text.strip()
 
 
-def _transcribe_with_retries(audio_path: Path, language: str | None) -> str:
+def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
     attempts = max(1, get_settings().transcription_max_retries)
     for attempt in range(attempts):
         try:
-            return _transcribe_segment(audio_path, language)
+            return _transcribe_segment(audio_path, language, custom_prompt)
         except AppError as exc:
             if not exc.retryable or attempt + 1 == attempts:
                 raise
@@ -90,6 +90,7 @@ def _transcribe_file(
     duration_seconds: float,
     language: str | None,
     progress_callback=None,
+    custom_prompt: str | None = None,
 ) -> tuple[str, int]:
     settings = get_settings()
     segment_seconds = settings.transcription_segment_seconds
@@ -116,7 +117,7 @@ def _transcribe_file(
             raise AppError("TRANSCRIPTION_SEGMENT_EMPTY", "An audio segment was empty.", 422)
         if progress_callback:
             progress_callback(index + 1, count)
-        chunks.append(_transcribe_with_retries(segment, language))
+        chunks.append(_transcribe_with_retries(segment, language, custom_prompt))
     return "\n\n".join(chunks), count
 
 
@@ -125,5 +126,6 @@ async def transcribe_file(
     duration_seconds: float,
     language: str | None,
     progress_callback=None,
+    custom_prompt: str | None = None,
 ) -> tuple[str, int]:
-    return await asyncio.to_thread(_transcribe_file, normalized_path, duration_seconds, language, progress_callback)
+    return await asyncio.to_thread(_transcribe_file, normalized_path, duration_seconds, language, progress_callback, custom_prompt)

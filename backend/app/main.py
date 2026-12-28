@@ -1,5 +1,6 @@
 """Replacement AMVO API entrypoint."""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.api.v1.router import router as v1_router
 from app.core.config import get_settings
 from app.core.errors import AppError
+from app.core.retention import retention_loop
 from app.middleware.request_id import RequestIdMiddleware
 
 
@@ -21,7 +23,10 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("Starting %s in %s", settings.app_name, settings.environment)
+    retention_task = asyncio.create_task(retention_loop())
     yield
+    retention_task.cancel()
+    await asyncio.gather(retention_task, return_exceptions=True)
     logger.info("Stopping %s", settings.app_name)
 
 

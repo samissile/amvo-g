@@ -63,8 +63,8 @@ def _job_view(document: dict[str, Any]) -> dict[str, Any]:
     for key in ("created_at", "updated_at", "started_at", "completed_at"):
         if result.get(key):
             result[key] = result[key].isoformat()
-    result.pop("owner_uid", None)
-    result.pop("idempotency_key", None)
+    for key in ("owner_uid", "idempotency_key", "transcription_prompt", "summary_prompt"):
+        result.pop(key, None)
     return result
 
 
@@ -91,6 +91,10 @@ async def create_job(
     client = get_firestore_client()
     now = _now()
 
+    from app.api.settings import DEFAULT_TRANSCRIPTION, DEFAULT_SUMMARY
+    prefs = client.collection("user_settings").document(owner_uid).get().to_dict() or {}
+    user_prompts = {"transcription_prompt": prefs.get("transcription_prompt") or DEFAULT_TRANSCRIPTION, "summary_prompt": prefs.get("summary_prompt") or DEFAULT_SUMMARY}
+
     def persist() -> dict[str, Any]:
         if idempotency_key:
             idem_id = f"{owner_uid}:{idempotency_key}"
@@ -115,6 +119,7 @@ async def create_job(
             "job_type": job_type,
             "language": language,
             "analysis_profile": analysis_profile,
+            **user_prompts,
             "status": "queued",
             "step": "queued",
             "progress": 0,

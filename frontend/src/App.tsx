@@ -4,7 +4,7 @@ import { auth } from './firebase';
 import { apiRequest, uploadToSignedUrl } from './api';
 import './styles.css';
 
-type Job = { job_id: string; media_id?: string; status: string; step: string; progress: number; error_message?: string | null; analysis_summary?: string | null };
+type Job = { job_id: string; media_id?: string; status: string; step: string; progress: number; error_message?: string | null; analysis_summary?: string | null; created_at?: string };
 type UploadSession = { session_id: string; upload_url: string; headers: { 'Content-Type': string } };
 type Media = { media_id: string };
 type Artifact = { download_url: string; expires_in_seconds: string };
@@ -38,10 +38,11 @@ export default function App() {
   const [message, setMessage] = useState('Choose an audio or video file to begin.');
   const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [artifactUrls, setArtifactUrls] = useState<Record<string, string>>({});
-  const [resultsError, setResultsError] = useState('');
-  const [transcript, setTranscript] = useState('');
-  const [analysis, setAnalysis] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [transcriptionPrompt, setTranscriptionPrompt] = useState('');
+  const [summaryPrompt, setSummaryPrompt] = useState('');
+  const [history, setHistory] = useState<Job[]>([]);
+  const [settingsMessage, setSettingsMessage] = useState('');
   const [agentKeys, setAgentKeys] = useState<AgentCredential[]>([]);
   const [agentName, setAgentName] = useState('My AI agent');
   const [selectedScopes, setSelectedScopes] = useState<string[]>(['media:read', 'jobs:read', 'transcripts:read']);
@@ -69,7 +70,10 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     let active = true;
-    void user.getIdToken().then((token) => apiRequest<{ keys: AgentCredential[] }>('/agent-keys', token)).then((result) => { if (active) setAgentKeys(result.keys); }).catch((error) => { if (active) setAgentError(error instanceof Error ? error.message : 'Could not load agent keys.'); });
+    void user.getIdToken().then(async (token) => {
+      const [keyData, prefs, jobs] = await Promise.all([apiRequest<{ keys: AgentCredential[] }>('/agent-keys', token), apiRequest<{ transcription_prompt: string; summary_prompt: string }>('/settings', token), apiRequest<{ jobs: Job[] }>('/jobs', token)]);
+      if (active) { setAgentKeys(keyData.keys); setTranscriptionPrompt(prefs.transcription_prompt); setSummaryPrompt(prefs.summary_prompt); setHistory(jobs.jobs); }
+    }).catch((error) => { if (active) setAgentError(error instanceof Error ? error.message : 'Could not load account data.'); });
     return () => { active = false; };
   }, [user]);
 
@@ -91,9 +95,15 @@ export default function App() {
     finally { setAgentBusy(false); }
   }
 
+  async function saveSettings(event: FormEvent) {
+    event.preventDefault(); if (!user) return;
+    try { await apiRequest('/settings', await user.getIdToken(), { method: 'PUT', body: JSON.stringify({ transcription_prompt: transcriptionPrompt, summary_prompt: summaryPrompt }) }); setSettingsMessage('Saved. Prompts apply to new jobs.'); }
+    catch (error) { setSettingsMessage(error instanceof Error ? error.message : 'Could not save settings.'); }
+  }
+
   async function start() {
     if (!user || !file) return;
-    setBusy(true); setUploadProgress(0); setMessage('Preparing secure upload…'); setJob(null); setArtifactUrls({}); setTranscript(''); setAnalysis(''); setResultsError('');
+    setBusy(true); setUploadProgress(0); setMessage('Preparing secure upload…'); setJob(null);
     try {
       const idToken = await user.getIdToken();
       const session = await apiRequest<UploadSession>('/media/uploads', idToken, { method: 'POST', body: JSON.stringify({ filename: file.name, content_type: getUploadContentType(file), size_bytes: file.size }) });
@@ -101,6 +111,7 @@ export default function App() {
       const media = await apiRequest<Media>(`/media/uploads/${session.session_id}/confirm`, idToken, { method: 'POST' });
       const created = await apiRequest<Job>('/jobs', idToken, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ media_id: media.media_id, job_type: 'transcription_analysis' }) });
       setJob({ ...created, media_id: media.media_id }); setMessage('Upload complete. Your job is queued.');
+      setHistory((items) => [created, ...items]);
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Request failed.'); }
     finally { setBusy(false); }
   }
@@ -113,26 +124,6 @@ export default function App() {
       catch { /* keep polling through transient network failures */ }
     }, 3000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [user, job?.job_id, job?.status]);
-
-  useEffect(() => {
-    if (!user || !job || !['completed', 'partially_completed'].includes(job.status)) return;
-    let active = true;
-    const load = async (name: string) => {
-      try {
-        const result = await apiRequest<Artifact>(`/jobs/${job.job_id}/artifacts/${name}`, await user.getIdToken());
-        if (!active) return;
-        setArtifactUrls((current) => ({ ...current, [name]: result.download_url }));
-        if (name === 'transcript' || name === 'analysis-markdown') {
-          const response = await fetch(result.download_url);
-          if (!response.ok) throw new Error(`Could not load ${name} (${response.status}).`);
-          const text = await response.text();
-          if (active) name === 'transcript' ? setTranscript(text) : setAnalysis(text);
-        }
-      } catch (error) { if (active && !(error instanceof Error && error.message.includes('(409)'))) setResultsError(error instanceof Error ? error.message : 'Could not load results.'); }
-    };
-    void load('transcript'); void load('transcript-json'); void load('analysis'); void load('analysis-markdown');
-    return () => { active = false; };
   }, [user, job?.job_id, job?.status]);
 
   async function cancelJob() {
@@ -154,5 +145,5 @@ export default function App() {
   if (!authReady) return <main className="shell"><p role="status">Restoring your secure session…</p></main>;
   if (!user) return <main className="shell auth-shell"><section className="card"><p className="eyebrow">AMVO AI</p><h1>Private media intelligence.</h1><form onSubmit={authenticate} className="auth-form"><label>Email<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label>Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={6} required value={password} onChange={(event) => setPassword(event.target.value)} /></label><button type="submit">{authMode === 'login' ? 'Sign in' : 'Create account'}</button></form><button className="link-button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'login' ? 'New here? Create an account' : 'Already registered? Sign in'}</button>{authError && <p className="error" role="alert">{authError}</p>}</section></main>;
 
-  return <main className="shell"><header className="topbar"><div><p className="eyebrow">AMVO AI / workspace</p><h1>Transcribe and understand.</h1><p className="muted">Signed in as {user.email ?? user.uid}</p></div><button className="secondary" onClick={() => void signOut(auth)}>Sign out</button></header><section className="card"><h2>Agent API keys</h2><form className="key-form" onSubmit={(event) => { event.preventDefault(); void createAgentKey(); }}><label>Key name<input required maxLength={80} value={agentName} onChange={(event) => setAgentName(event.target.value)} /></label><fieldset><legend>Permissions</legend><div className="scope-grid">{agentScopes.map((scope) => <label key={scope}><input type="checkbox" checked={selectedScopes.includes(scope)} onChange={(event) => setSelectedScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))} />{scope}</label>)}</div></fieldset><button disabled={agentBusy || selectedScopes.length === 0}>{agentBusy ? 'Working…' : 'Generate API key'}</button></form>{newAgentKey && <div className="key-reveal" role="status"><strong>Copy this key now — it cannot be viewed again.</strong><div className="key-copy"><code>{newAgentKey}</code><button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newAgentKey)}>Copy key</button></div></div>}{agentError && <p className="error" role="alert">{agentError}</p>}{agentKeys.length > 0 && <div className="key-list">{agentKeys.map((key) => <div className="key-item" key={key.key_id}><div><strong>{key.name}</strong><p className="hint">amvo_agent_…{key.key_hint} · {key.scopes.join(', ')}</p><span className={key.revoked_at ? 'error' : 'status'}>{key.revoked_at ? 'Revoked' : 'Active'}</span>{key.last_used_at && <span className="hint"> · Last used {new Date(key.last_used_at).toLocaleString()}</span>}</div><button className="secondary" disabled={agentBusy || !!key.revoked_at} onClick={() => void revokeAgentKey(key.key_id)}>Revoke</button></div>)}</div>}</section><section className="card"><h2>New analysis</h2><label className="drop" htmlFor="media-file"><span>{file ? file.name : 'Choose audio or video'}</span><input id="media-file" ref={fileInput} type="file" accept="audio/*,video/*,.mp3,.m4a,.mp4,.wav,.aac,.flac,.ogg,.opus,.webm,.wma,.aiff,.aif,.amr,.caf,.mka,.mkv" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label><button disabled={!file || busy} onClick={start}>{busy ? 'Working…' : 'Start analysis'}</button>{busy && uploadProgress > 0 && <div className="upload-state"><div className="row"><span>Uploading</span><span>{uploadProgress}%</span></div><progress aria-label="Upload progress" max="100" value={uploadProgress} /></div>}<p className="message" role="status">{message}</p></section>{job && <section className="card" aria-live="polite"><div className="row"><h2>Job status</h2><strong className="status">{job.status.replace(/_/g, ' ')}</strong></div><div className="progress" role="progressbar" aria-label="Job progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={job.progress}><i style={{ width: `${job.progress}%` }} /></div><p className="muted">{job.step.replace(/_/g, ' ')} · {job.progress}%</p>{!terminal.includes(job.status) && <button className="secondary" disabled={busy} onClick={cancelJob}>Cancel job</button>}{job.analysis_summary && <p>{job.analysis_summary}</p>}{job.error_message && <div className="notice"><p className="error">{job.error_message}</p>{job.media_id && <button disabled={busy} onClick={retryJob}>Retry analysis</button>}</div>}{resultsError && <p className="error" role="alert">{resultsError}</p>}{Object.entries({ transcript: 'Transcript text', 'transcript-json': 'Transcript JSON', analysis: 'Analysis JSON', 'analysis-markdown': 'Analysis report' }).map(([key, label]) => artifactUrls[key] && <a className="download" key={key} href={artifactUrls[key]} target="_blank" rel="noreferrer">Download {label}</a>)}{transcript && <article className="result"><h3>Transcript</h3><pre>{transcript}</pre></article>}{analysis && <article className="result"><h3>Analysis</h3><pre>{analysis}</pre></article>}</section>}</main>;
+  return <main className="shell"><header className="topbar"><div><p className="eyebrow">AMVO AI / workspace</p><h1>Transcribe and understand.</h1><p className="muted">Signed in as {user.email ?? user.uid}</p></div><div><button className="secondary" onClick={() => setSettingsOpen(!settingsOpen)}>{settingsOpen ? 'Close settings' : 'Settings'}</button> <button className="secondary" onClick={() => void signOut(auth)}>Sign out</button></div></header>{settingsOpen && <><section className="card"><h2>Personal prompts</h2><p className="muted">Leave a prompt blank to use the app default. Changes apply to new jobs.</p><form className="key-form" onSubmit={(event) => void saveSettings(event)}><label>Transcription prompt<textarea rows={5} value={transcriptionPrompt} onChange={(event) => setTranscriptionPrompt(event.target.value)} placeholder="Verbatim transcription without added titles or speaker labels." /></label><label>Summary prompt<textarea rows={8} value={summaryPrompt} onChange={(event) => setSummaryPrompt(event.target.value)} placeholder="Legacy AMVO Traditional Chinese summary prompt." /></label><button>Save prompts</button><p role="status">{settingsMessage}</p></form></section><section className="card"><h2>API management</h2><form className="key-form" onSubmit={(event) => { event.preventDefault(); void createAgentKey(); }}><label>Key name<input required maxLength={80} value={agentName} onChange={(event) => setAgentName(event.target.value)} /></label><fieldset><legend>Permissions</legend><div className="scope-grid">{agentScopes.map((scope) => <label key={scope}><input type="checkbox" checked={selectedScopes.includes(scope)} onChange={(event) => setSelectedScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))} />{scope}</label>)}</div></fieldset><button disabled={agentBusy || selectedScopes.length === 0}>{agentBusy ? 'Working…' : 'Generate API key'}</button></form>{newAgentKey && <div className="key-reveal" role="status"><strong>Copy this key now — it cannot be viewed again.</strong><div className="key-copy"><code>{newAgentKey}</code><button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newAgentKey)}>Copy key</button></div></div>}{agentError && <p className="error" role="alert">{agentError}</p>}{agentKeys.length > 0 && <div className="key-list">{agentKeys.map((key) => <div className="key-item" key={key.key_id}><div><strong>{key.name}</strong><p className="hint">amvo_agent_…{key.key_hint} · {key.scopes.join(', ')}</p><span className={key.revoked_at ? 'error' : 'status'}>{key.revoked_at ? 'Revoked' : 'Active'}</span>{key.last_used_at && <span className="hint"> · Last used {new Date(key.last_used_at).toLocaleString()}</span>}</div><button className="secondary" disabled={agentBusy || !!key.revoked_at} onClick={() => void revokeAgentKey(key.key_id)}>Revoke</button></div>)}</div>}</section></>}<section className="card"><h2>New analysis</h2><label className="drop" htmlFor="media-file"><span>{file ? file.name : 'Choose audio or video'}</span><input id="media-file" ref={fileInput} type="file" accept="audio/*,video/*,.mp3,.m4a,.mp4,.wav,.aac,.flac,.ogg,.opus,.webm,.wma,.aiff,.aif,.amr,.caf,.mka,.mkv" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label><button disabled={!file || busy} onClick={start}>{busy ? 'Working…' : 'Start analysis'}</button>{busy && uploadProgress > 0 && <div className="upload-state"><div className="row"><span>Uploading</span><span>{uploadProgress}%</span></div><progress aria-label="Upload progress" max="100" value={uploadProgress} /></div>}<p className="message" role="status">{message}</p></section>{job && <section className="card" aria-live="polite"><div className="row"><h2>Job status</h2><strong className="status">{job.status.replace(/_/g, ' ')}</strong></div><div className="progress" role="progressbar" aria-label="Job progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={job.progress}><i style={{ width: `${job.progress}%` }} /></div><p className="muted">{job.step.replace(/_/g, ' ')} · {job.progress}%</p>{!terminal.includes(job.status) && <button className="secondary" disabled={busy} onClick={cancelJob}>Cancel job</button>}{job.error_message && <div className="notice"><p className="error">{job.error_message}</p>{job.media_id && <button disabled={busy} onClick={retryJob}>Retry analysis</button>}</div>}</section>}{history.length > 0 && <section className="card"><h2>History</h2><div className="key-list">{history.map((item) => <div className="key-item" key={item.job_id}><div><strong>{item.status.replace(/_/g, ' ')}</strong><p className="hint">{item.job_id} · {item.created_at ? new Date(item.created_at).toLocaleString() : 'Recent'}</p></div><span className="muted">{item.progress}%</span></div>)}</div><p className="hint">Jobs and related files are kept for seven days.</p></section>}</main>;
 }
