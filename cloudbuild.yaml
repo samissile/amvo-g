@@ -26,6 +26,8 @@ steps:
     - 'gcr.io/fluid-acrobat-472604-j1/github.com/samissile/amvo-g:$COMMIT_SHA'
     - '--region'
     - 'asia-east1'
+    - '--timeout'
+    - '900s'
 
   # Step 4: Build the production frontend. Vite embeds these public client values
   # at build time. They match the live Firebase Hosting bundle and must not fall

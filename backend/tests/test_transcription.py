@@ -205,3 +205,35 @@ def test_default_segment_length_splits_long_audio_into_300_second_pieces(tmp_pat
     assert extracted["segment-0000.mp3"] == {"start": 0.0, "duration": 300.0}
     assert extracted["segment-0001.mp3"] == {"start": 300.0, "duration": 300.0}
     assert text == f"{GOOD_FIRST_HALF}\n\n{GOOD_FIRST_HALF}"
+
+
+def test_retry_resumes_from_next_unfinished_segment(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+    transcribed: list[str] = []
+    finished: list[int] = []
+
+    def fake_transcribe(audio_path, language, custom_prompt=None):
+        transcribed.append(audio_path.name)
+        return GOOD_SECOND_HALF
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", side_effect=fake_transcribe),
+    ):
+        text, count = transcription._transcribe_file(
+            normalized,
+            600,
+            None,
+            job_id="job-resume",
+            completed_chunks={0: GOOD_FIRST_HALF},
+            segment_complete_callback=lambda current, chunk, warnings: finished.append(current),
+        )
+
+    assert count == 2
+    assert text == f"{GOOD_FIRST_HALF}\n\n{GOOD_SECOND_HALF}"
+    assert "segment-0000.mp3" not in extracted
+    assert extracted["segment-0001.mp3"] == {"start": 300.0, "duration": 300.0}
+    assert transcribed == ["segment-0001.mp3"]
+    assert finished == [2]
