@@ -1,4 +1,4 @@
-"""Configurable OpenAI-compatible audio transcription provider."""
+"""Gemini-first transcription with an OpenAI-compatible fallback provider."""
 
 import asyncio
 import base64
@@ -19,7 +19,41 @@ MAX_SEGMENTS = 300
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 
-def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise AppError("GEMINI_NOT_CONFIGURED", "The official Gemini transcription API is not configured.", 503)
+    instruction = custom_prompt.strip() if custom_prompt and custom_prompt.strip() else "Transcribe the provided audio verbatim. Return only the transcript text."
+    if language:
+        instruction += f" The expected language is {language}."
+    payload = {"contents": [{"parts": [
+        {"text": instruction},
+        {"inline_data": {"mime_type": "audio/mpeg", "data": base64.b64encode(audio_path.read_bytes()).decode("ascii")}},
+    ]}], "generationConfig": {"temperature": 0}}
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_transcription_model}:generateContent?key={settings.gemini_api_key}"
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise AppError("TRANSCRIPTION_RESPONSE_TOO_LARGE", "The transcription response exceeded the allowed size.", 502)
+            data: dict[str, Any] = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise AppError("TRANSCRIPTION_PROVIDER_ERROR", "The Gemini transcription provider rejected the request.", 502, retryable=exc.code >= 500 or exc.code == 429, details={"provider_status": exc.code}) from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise AppError("TRANSCRIPTION_PROVIDER_UNAVAILABLE", "The Gemini transcription provider could not be reached.", 503, retryable=True) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini transcription provider returned an invalid response.", 502) from exc
+    try:
+        text = "".join(part["text"] for part in data["candidates"][0]["content"]["parts"] if "text" in part)
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini response did not contain transcript text.", 502) from exc
+    if not text.strip():
+        raise AppError("TRANSCRIPTION_EMPTY", "The Gemini provider returned an empty transcript.", 502, retryable=True)
+    return text.strip()
+
+
+def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
     settings = get_settings()
     if not settings.transcription_api_endpoint or not settings.transcription_api_key:
         raise AppError(
@@ -72,8 +106,20 @@ def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: s
         raise AppError("TRANSCRIPTION_EMPTY", "The transcription provider returned an empty transcript.", 502, retryable=True)
     return text.strip()
 
+def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+    settings = get_settings()
+    if settings.gemini_api_key:
+        try:
+            return _transcribe_gemini(audio_path, language, custom_prompt)
+        except AppError:
+            # Retain the existing compatible provider as an operational fallback.
+            if not settings.transcription_api_endpoint or not settings.transcription_api_key:
+                raise
+    if settings.transcription_api_endpoint and settings.transcription_api_key:
+        return _transcribe_segment_fallback(audio_path, language, custom_prompt)
+    raise AppError("TRANSCRIPTION_NOT_CONFIGURED", "Configure GEMINI_API_KEY or a fallback transcription endpoint and key.", 503)
 
-def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
+
     attempts = max(1, get_settings().transcription_max_retries)
     for attempt in range(attempts):
         try:

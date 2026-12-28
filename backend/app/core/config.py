@@ -22,6 +22,8 @@ class Settings:
     tasks_queue: str | None
     worker_service_url: str | None
     worker_service_account_email: str | None
+    gemini_api_key: str | None
+    gemini_transcription_model: str
     transcription_api_endpoint: str | None
     transcription_api_key: str | None
     transcription_model: str
@@ -30,7 +32,6 @@ class Settings:
     analysis_api_endpoint: str | None
     analysis_api_key: str | None
     analysis_model: str
-    analysis_max_transcript_chars: int
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -58,6 +59,8 @@ class Settings:
             tasks_queue=os.getenv("TASKS_QUEUE"),
             worker_service_url=os.getenv("WORKER_SERVICE_URL"),
             worker_service_account_email=os.getenv("WORKER_SERVICE_ACCOUNT_EMAIL"),
+            gemini_api_key=os.getenv("GEMINI_API_KEY"),
+            gemini_transcription_model=os.getenv("GEMINI_TRANSCRIPTION_MODEL", "gemini-2.5-flash"),
             transcription_api_endpoint=os.getenv("TRANSCRIPTION_API_ENDPOINT"),
             transcription_api_key=os.getenv("TRANSCRIPTION_API_KEY"),
             transcription_model=os.getenv("TRANSCRIPTION_MODEL", "gemini-2.5-flash"),
@@ -66,7 +69,6 @@ class Settings:
             analysis_api_endpoint=os.getenv("ANALYSIS_API_ENDPOINT"),
             analysis_api_key=os.getenv("ANALYSIS_API_KEY"),
             analysis_model=os.getenv("ANALYSIS_MODEL", ""),
-            analysis_max_transcript_chars=int(os.getenv("ANALYSIS_MAX_TRANSCRIPT_CHARS", "100000")),
         )
 
 

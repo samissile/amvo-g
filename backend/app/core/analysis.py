@@ -33,13 +33,6 @@ def _analyze(transcript: str, profile: str | None, custom_prompt: str | None = N
     settings = get_settings()
     if not settings.analysis_api_endpoint or not settings.analysis_api_key or not settings.analysis_model:
         raise AppError("ANALYSIS_NOT_CONFIGURED", "Analysis endpoint, key, and model must be configured.", 503)
-    if len(transcript) > settings.analysis_max_transcript_chars:
-        raise AppError(
-            "TRANSCRIPT_TOO_LARGE_FOR_ANALYSIS",
-            "The transcript exceeds the configured analysis size limit.",
-            413,
-            details={"max_characters": settings.analysis_max_transcript_chars},
-        )
     payload = {
         "model": settings.analysis_model,
         "messages": [{"role": "user", "content": _analysis_prompt(transcript, profile, custom_prompt, filename)}],
