@@ -28,6 +28,7 @@ class Settings:
     transcription_api_key: str | None
     transcription_model: str
     transcription_segment_seconds: int
+    transcription_segment_timeout_seconds: float
     transcription_max_retries: int
     analysis_api_endpoint: str | None
     analysis_api_key: str | None
@@ -65,6 +66,7 @@ class Settings:
             transcription_api_key=os.getenv("TRANSCRIPTION_API_KEY"),
             transcription_model=os.getenv("TRANSCRIPTION_MODEL", "gemini-2.5-flash"),
             transcription_segment_seconds=int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "300")),
+            transcription_segment_timeout_seconds=float(os.getenv("TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS", "30")),
             transcription_max_retries=int(os.getenv("TRANSCRIPTION_MAX_RETRIES", "3")),
             analysis_api_endpoint=os.getenv("ANALYSIS_API_ENDPOINT"),
             analysis_api_key=os.getenv("ANALYSIS_API_KEY"),
