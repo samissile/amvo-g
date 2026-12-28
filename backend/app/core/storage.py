@@ -4,6 +4,7 @@ import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unicodedata import category
 from uuid import uuid4
 
 import google.auth
@@ -52,10 +53,19 @@ def _bucket() -> storage.Bucket:
     return client.bucket(bucket_name)
 
 
+def _filename_basename(filename: str) -> str:
+    return filename.replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def _safe_filename(filename: str) -> str:
-    name = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    name = _filename_basename(filename).strip()
     name = _SAFE_FILENAME.sub("_", name)[:160]
     return name or "media-upload"
+
+
+def _display_filename(filename: str, safe_name: str) -> str:
+    name = "".join(char for char in _filename_basename(filename) if category(char) not in {"Cc", "Cs", "Zl", "Zp"})
+    return name.strip()[:255].rstrip() or safe_name
 
 
 def _validate_upload_request(filename: str, content_type: str, size_bytes: int) -> tuple[str, str]:
@@ -116,7 +126,7 @@ async def create_upload_session(owner_uid: str, filename: str, content_type: str
         "session_id": session_id,
         "owner_uid": owner_uid,
         "object_name": object_name,
-        "filename": safe_name,
+        "filename": _display_filename(filename, safe_name),
         "content_type": normalized_type,
         "size_bytes": size_bytes,
         "status": "issued",

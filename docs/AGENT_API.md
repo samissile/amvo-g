@@ -127,7 +127,7 @@ Request:
 
 Constraints:
 
-- `filename`: 1–255 characters. Path components are removed and unsafe characters are normalized.
+- `filename`: 1–255 characters. The `filename` returned in upload confirmation and job responses preserves the original display name, including Unicode, spaces, and ordinary punctuation, after removing directory components and control characters and trimming surrounding whitespace. The Cloud Storage object path (`object_name`) uses a separate sanitized name.
 - `size_bytes`: greater than zero and no more than 2 GiB (`2147483648`).
 - Supported content types: `audio/mpeg`, `audio/mp4`, `audio/wav`, `audio/x-wav`, `audio/aac`, `audio/flac`, `audio/ogg`, `audio/opus`, `audio/webm`, `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska`.
 
