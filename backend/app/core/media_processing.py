@@ -21,6 +21,8 @@ from app.core.analysis import analyze_transcript
 JOB_COLLECTION = "jobs"
 MEDIA_COLLECTION = "media_assets"
 PROCESS_TIMEOUT_SECONDS = 900
+# Single-pass EBU R128 loudness normalization for long speech with occasional loud spikes.
+AUDIO_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
 logger = logging.getLogger(__name__)
 
 
@@ -108,8 +110,10 @@ def _prepare(job: dict[str, Any], media: dict[str, Any]) -> dict[str, Any]:
             raise AppError("MEDIA_TOO_LONG", "Media longer than 24 hours is not supported.", 413)
 
         _run([
-            "ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-            "-c:a", "libmp3lame", "-b:a", "96k", str(normalized),
+            "ffmpeg", "-y", "-i", str(source), "-vn",
+            "-af", AUDIO_LOUDNORM_FILTER,
+            "-ac", "1", "-ar", "16000",
+            "-c:a", "libmp3lame", "-b:a", "64k", str(normalized),
         ])
         normalized_object = f"users/{job['owner_uid']}/jobs/{job['job_id']}/normalized/audio.mp3"
         normalized_blob = bucket.blob(normalized_object)

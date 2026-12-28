@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from app.core import media_processing
 
 
-def test_prepare_media_normalizes_audio_to_16khz_96kbps_mono():
+def test_prepare_media_normalizes_audio_to_16khz_64kbps_mono_with_loudnorm():
     job = {"job_id": "job-norm", "owner_uid": "user-1"}
     media = {"object_name": "users/user-1/media/source.m4a"}
     commands: list[list[str]] = []
@@ -36,11 +36,15 @@ def test_prepare_media_normalizes_audio_to_16khz_96kbps_mono():
 
     ffmpeg = next(command for command in commands if command[0] == "ffmpeg")
     assert "-vn" in ffmpeg
+    assert ffmpeg[ffmpeg.index("-af") + 1] == media_processing.AUDIO_LOUDNORM_FILTER
+    assert ffmpeg[ffmpeg.index("-af") + 1].startswith("loudnorm=")
+    assert "I=-16" in ffmpeg[ffmpeg.index("-af") + 1]
+    assert "TP=-1.5" in ffmpeg[ffmpeg.index("-af") + 1]
     assert ffmpeg[ffmpeg.index("-ac") + 1] == "1"
     assert ffmpeg[ffmpeg.index("-ar") + 1] == "16000"
     assert ffmpeg[ffmpeg.index("-c:a") + 1] == "libmp3lame"
-    assert ffmpeg[ffmpeg.index("-b:a") + 1] == "96k"
-    assert "64k" not in ffmpeg
+    assert ffmpeg[ffmpeg.index("-b:a") + 1] == "64k"
+    assert "96k" not in ffmpeg
     assert result["duration_seconds"] == 12.5
     assert result["normalized_object_name"] == "users/user-1/jobs/job-norm/normalized/audio.mp3"
     blob.upload_from_filename.assert_called_once()
