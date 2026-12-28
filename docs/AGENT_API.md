@@ -4,7 +4,21 @@
 **Base path:** `/api/v1`  
 **Purpose:** secure media upload, transcription, and optional AI analysis.
 
-This document describes the implemented replacement API in `backend/app`. It is intended for AI agents and automation clients. The interactive OpenAPI document is also available at `GET /docs` on the deployed API.
+This document describes the implemented replacement API in `backend/app`. It is intended for AI agents and automation clients. The interactive OpenAPI document is also available at `https://api.amvo.pp.ua/docs` on the deployed API. The production API origin is `https://api.amvo.pp.ua`.
+
+## Browser app API coverage
+
+The React web app uses Firebase Email/Password authentication and sends the Firebase ID token as `Authorization: Bearer <token>`. It uploads media directly to signed Cloud Storage URLs, then confirms the upload and creates an asynchronous analysis job. The API origin is configured by `VITE_API_BASE_URL` (defaults locally to `http://localhost:8080/api/v1`).
+
+In addition to the upload/job endpoints below, the app calls:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/jobs` | List the current user's most recent 100 jobs; response is `{ "jobs": [...] }`. |
+| `GET` | `/api/v1/settings` | Get saved transcription and summary prompts plus built-in defaults. |
+| `PUT` | `/api/v1/settings` | Save prompts for future jobs; body fields are `transcription_prompt` (max 4000 chars) and `summary_prompt` (max 8000 chars); response includes `ok: true` and the saved fields. |
+
+The web app creates jobs with `job_type: "transcription_analysis"`, polls job status approximately every three seconds, and uses `POST /jobs/{job_id}/cancel` or `GET /jobs/{job_id}/artifacts/{artifact}` for cancellation and downloads. The UI supports audio/video selection; actual accepted content types and size constraints are enforced by the upload API, not by the file picker. Agent clients do not have settings or job-list endpoints in the current implementation.
 
 ## Agent quickstart
 
@@ -39,7 +53,7 @@ curl "$AMVO_API/api/v1/agent/jobs/$JOB_ID/artifacts/transcript" \
   -H "X-Agent-Key: $AMVO_AGENT_KEY"
 ```
 
-`$AMVO_API` is the API origin, for example `https://api.example.com`; do not append `/api/v1` to it in the commands above.
+`$AMVO_API` is the API origin; for production, set it to `https://api.amvo.pp.ua`. Do not append `/api/v1` to it in the commands above.
 
 ## Authentication
 
@@ -316,6 +330,8 @@ For a browser or trusted integration using a Firebase ID token, the media and jo
 - `POST /api/v1/media/uploads`
 - `POST /api/v1/media/uploads/{session_id}/confirm`
 - `GET /api/v1/media/{media_id}/download`
+- `GET /api/v1/jobs` (Firebase ID token; returns the most recent 100 jobs)
+- `GET /api/v1/settings` and `PUT /api/v1/settings` (Firebase ID token; per-user transcription and summary prompts)
 - `POST /api/v1/jobs`
 - `GET /api/v1/jobs/{job_id}`
 - `GET /api/v1/jobs/{job_id}/artifacts/{artifact}`
@@ -323,7 +339,7 @@ For a browser or trusted integration using a Firebase ID token, the media and jo
 
 The request and response schemas are identical; replace `X-Agent-Key` with `Authorization: Bearer <firebase-id-token>`.
 
-## Automation guidance
+The web app displays job history and keeps polling the active job every three seconds. Its prompt settings are stored per user and apply to new jobs; blank prompts use built-in defaults. The upload control accepts common audio/video extensions, but the backend's supported content types and size limits remain authoritative. Signed upload URLs are used for the actual file transfer, so the Firebase token is sent only to the API, not to Cloud Storage.
 
 1. Preserve `media_id` and `job_id`; do not infer them from filenames.
 2. Use a deterministic `Idempotency-Key` for job creation retries.

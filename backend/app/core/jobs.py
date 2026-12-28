@@ -116,6 +116,8 @@ async def create_job(
             "job_id": job_id,
             "owner_uid": owner_uid,
             "media_id": media_id,
+            "filename": media.get("filename"),
+            "size_bytes": media.get("size_bytes"),
             "job_type": job_type,
             "language": language,
             "analysis_profile": analysis_profile,
