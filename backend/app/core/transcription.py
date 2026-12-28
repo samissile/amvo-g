@@ -18,6 +18,9 @@ from app.core.errors import AppError
 MAX_SEGMENTS = 300
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_QUALITY_REPROCESS_ATTEMPTS = 2
+MIN_RECOVERY_SEGMENT_SECONDS = 30
+MAX_RECOVERY_SPLIT_DEPTH = 8
+OUTPUT_LIMIT_FINISH_REASONS = frozenset({"MAX_TOKENS", "LENGTH", "length"})
 
 
 def check_transcript_quality(text: str, duration_seconds: float | None = None) -> list[dict[str, str]]:
@@ -43,6 +46,28 @@ def check_transcript_quality(text: str, duration_seconds: float | None = None) -
     if duration_seconds and duration_seconds > 60 and len(tokens) >= 8 and len(tokens) / (duration_seconds / 60) < 8:
         warnings.append({"code": "possibly_truncated", "severity": "warning", "message": "This segment is unusually short for its audio duration; it may be incomplete."})
     return warnings
+
+
+def _has_repetition_loop(warnings: list[dict[str, str]]) -> bool:
+    return any(warning.get("code") == "repeated_phrase" for warning in warnings)
+
+
+def _quality_retry_prompt(custom_prompt: str | None) -> str:
+    prefix = custom_prompt.strip() + "\n\n" if custom_prompt and custom_prompt.strip() else ""
+    return prefix + (
+        "Re-transcribe this audio segment carefully. Check that the transcript covers the entire segment and does not contain accidental repeated phrases. "
+        "Preserve repetitions that are genuinely spoken. Return only the transcript."
+    )
+
+
+def _raise_if_output_limited(finish_reason: str | None) -> None:
+    if finish_reason in OUTPUT_LIMIT_FINISH_REASONS:
+        raise AppError(
+            "TRANSCRIPTION_OUTPUT_LIMIT",
+            "The transcription provider stopped because it reached the output token limit.",
+            502,
+            details={"finish_reason": finish_reason},
+        )
 
 
 def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
@@ -71,7 +96,13 @@ def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: st
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini transcription provider returned an invalid response.", 502) from exc
     try:
-        text = "".join(part["text"] for part in data["candidates"][0]["content"]["parts"] if "text" in part)
+        candidate = data["candidates"][0]
+        finish_reason = candidate.get("finishReason")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini response did not contain transcript text.", 502) from exc
+    _raise_if_output_limited(finish_reason)
+    try:
+        text = "".join(part["text"] for part in candidate["content"]["parts"] if "text" in part)
     except (KeyError, IndexError, TypeError) as exc:
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The Gemini response did not contain transcript text.", 502) from exc
     if not text.strip():
@@ -125,7 +156,13 @@ def _transcribe_segment_fallback(audio_path: Path, language: str | None, custom_
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The transcription provider returned an invalid response.", 502) from exc
 
     try:
-        text = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        finish_reason = choice.get("finish_reason")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The transcription provider response did not contain transcript text.", 502) from exc
+    _raise_if_output_limited(finish_reason)
+    try:
+        text = choice["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise AppError("TRANSCRIPTION_RESPONSE_INVALID", "The transcription provider response did not contain transcript text.", 502) from exc
     if not isinstance(text, str) or not text.strip():
@@ -137,7 +174,10 @@ def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: s
     if settings.gemini_api_key:
         try:
             return _transcribe_gemini(audio_path, language, custom_prompt)
-        except AppError:
+        except AppError as exc:
+            # Output-limit failures need a shorter audio slice, not the same clip on the fallback provider.
+            if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT":
+                raise
             # Retain the existing compatible provider as an operational fallback.
             if not settings.transcription_api_endpoint or not settings.transcription_api_key:
                 raise
@@ -156,6 +196,116 @@ def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prom
                 raise
             time.sleep(min(20, 2 ** attempt) + random.uniform(0, 0.5))
     raise AppError("TRANSCRIPTION_FAILED", "Transcription failed after retries.", 502)
+
+
+def _extract_audio_segment(normalized_path: Path, start: float, duration: float, destination: Path) -> None:
+    try:
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(duration), "-i", str(normalized_path), "-c", "copy", str(destination)],
+            check=True,
+            capture_output=True,
+            timeout=180,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise AppError("TRANSCRIPTION_SEGMENT_FAILED", "Audio segment extraction failed.", 422, retryable=True) from exc
+    if not destination.exists() or destination.stat().st_size == 0:
+        raise AppError("TRANSCRIPTION_SEGMENT_EMPTY", "An audio segment was empty.", 422)
+
+
+def _can_split_segment(duration_seconds: float, depth: int) -> bool:
+    return duration_seconds > MIN_RECOVERY_SEGMENT_SECONDS and depth < MAX_RECOVERY_SPLIT_DEPTH
+
+
+def _transcribe_checked_segment(
+    audio_path: Path,
+    duration_seconds: float,
+    language: str | None,
+    custom_prompt: str | None,
+) -> tuple[str, list[dict[str, str]]]:
+    chunk = _transcribe_with_retries(audio_path, language, custom_prompt)
+    warnings = check_transcript_quality(chunk, duration_seconds)
+    retry_prompt = _quality_retry_prompt(custom_prompt)
+    for _ in range(MAX_QUALITY_REPROCESS_ATTEMPTS):
+        if not warnings:
+            break
+        chunk = _transcribe_with_retries(audio_path, language, retry_prompt)
+        warnings = check_transcript_quality(chunk, duration_seconds)
+    return chunk, warnings
+
+
+def _transcribe_audio_range(
+    normalized_path: Path,
+    start: float,
+    duration_seconds: float,
+    language: str | None,
+    custom_prompt: str | None,
+    segment_name: str,
+    depth: int = 0,
+    already_extracted: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    segment = normalized_path.parent / segment_name
+    if not already_extracted:
+        _extract_audio_segment(normalized_path, start, duration_seconds, segment)
+    try:
+        chunk, warnings = _transcribe_checked_segment(segment, duration_seconds, language, custom_prompt)
+    except AppError as exc:
+        if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT" and _can_split_segment(duration_seconds, depth):
+            return _split_and_transcribe_range(
+                normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth
+            )
+        if exc.code == "TRANSCRIPTION_OUTPUT_LIMIT":
+            raise AppError(
+                "TRANSCRIPTION_OUTPUT_LIMIT",
+                "A transcription segment hit the output token limit and could not be recovered by splitting.",
+                502,
+                details=exc.details,
+            ) from exc
+        raise
+
+    if _has_repetition_loop(warnings) and _can_split_segment(duration_seconds, depth):
+        return _split_and_transcribe_range(
+            normalized_path, start, duration_seconds, language, custom_prompt, segment_name, depth
+        )
+    if _has_repetition_loop(warnings):
+        raise AppError(
+            "TRANSCRIPTION_LOOP_DETECTED",
+            "A transcription segment remained in a repetition loop after retries and splitting.",
+            502,
+        )
+    return chunk, warnings
+
+
+def _split_and_transcribe_range(
+    normalized_path: Path,
+    start: float,
+    duration_seconds: float,
+    language: str | None,
+    custom_prompt: str | None,
+    segment_name: str,
+    depth: int,
+) -> tuple[str, list[dict[str, str]]]:
+    first_duration = duration_seconds / 2
+    second_duration = duration_seconds - first_duration
+    stem = Path(segment_name).stem
+    first_text, first_warnings = _transcribe_audio_range(
+        normalized_path,
+        start,
+        first_duration,
+        language,
+        custom_prompt,
+        f"{stem}-d{depth + 1}-a.mp3",
+        depth + 1,
+    )
+    second_text, second_warnings = _transcribe_audio_range(
+        normalized_path,
+        start + first_duration,
+        second_duration,
+        language,
+        custom_prompt,
+        f"{stem}-d{depth + 1}-b.mp3",
+        depth + 1,
+    )
+    return f"{first_text}\n{second_text}".strip(), first_warnings + second_warnings
 
 
 def _transcribe_file(
@@ -177,32 +327,20 @@ def _transcribe_file(
     chunks: list[str] = []
     for index in range(count):
         start = index * segment_seconds
-        segment = normalized_path.parent / f"segment-{index:04d}.mp3"
-        try:
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(segment_seconds), "-i", str(normalized_path), "-c", "copy", str(segment)],
-                check=True,
-                capture_output=True,
-                timeout=180,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise AppError("TRANSCRIPTION_SEGMENT_FAILED", "Audio segment extraction failed.", 422, retryable=True) from exc
-        if not segment.exists() or segment.stat().st_size == 0:
-            raise AppError("TRANSCRIPTION_SEGMENT_EMPTY", "An audio segment was empty.", 422)
+        segment_duration = min(segment_seconds, duration_seconds - start)
+        segment_name = f"segment-{index:04d}.mp3"
+        _extract_audio_segment(normalized_path, start, segment_duration, normalized_path.parent / segment_name)
         if progress_callback:
             progress_callback(index + 1, count)
-        segment_duration = min(segment_seconds, duration_seconds - start)
-        chunk = _transcribe_with_retries(segment, language, custom_prompt)
-        segment_warnings = check_transcript_quality(chunk, segment_duration)
-        for _ in range(MAX_QUALITY_REPROCESS_ATTEMPTS):
-            if not segment_warnings:
-                break
-            retry_prompt = (custom_prompt.strip() + "\n\n" if custom_prompt and custom_prompt.strip() else "") + (
-                "Re-transcribe this audio segment carefully. Check that the transcript covers the entire segment and does not contain accidental repeated phrases. "
-                "Preserve repetitions that are genuinely spoken. Return only the transcript."
-            )
-            chunk = _transcribe_with_retries(segment, language, retry_prompt)
-            segment_warnings = check_transcript_quality(chunk, segment_duration)
+        chunk, segment_warnings = _transcribe_audio_range(
+            normalized_path,
+            start,
+            segment_duration,
+            language,
+            custom_prompt,
+            segment_name,
+            already_extracted=True,
+        )
         chunks.append(chunk)
         if quality_callback:
             quality_callback(index + 1, segment_warnings)

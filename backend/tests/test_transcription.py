@@ -1,0 +1,207 @@
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.core.config import Settings, get_settings
+from app.core.errors import AppError
+from app.core import transcription
+
+
+LOOPING_TEXT = "正常內容。" + ("係啊，你係咪好細心啊？" * 20)
+GOOD_FIRST_HALF = "前半段係正常演講內容，冇循環。"
+GOOD_SECOND_HALF = "後半段繼續講領導力同團隊。"
+GENUINE_REPETITION = "好，好，好。我哋繼續。拍手，拍手。"
+
+
+def _settings(**overrides):
+    values = {
+        "transcription_segment_seconds": 300,
+        "transcription_max_retries": 1,
+        "gemini_api_key": "test-gemini-key",
+        "gemini_transcription_model": "gemini-2.5-flash",
+        "transcription_api_endpoint": None,
+        "transcription_api_key": None,
+        "transcription_model": "gemini-2.5-flash",
+    }
+    values.update(overrides)
+    return MagicMock(**values)
+
+
+def _write_normalized(tmp_path: Path) -> Path:
+    normalized = tmp_path / "normalized.mp3"
+    normalized.write_bytes(b"fake-normalized-audio")
+    return normalized
+
+
+def _ffmpeg_recorder(extracted: dict[str, dict[str, float]]):
+    def fake_run(command, check=True, capture_output=True, timeout=180):
+        destination = Path(command[-1])
+        start = float(command[command.index("-ss") + 1])
+        duration = float(command[command.index("-t") + 1])
+        destination.write_bytes(b"segment-bytes")
+        extracted[destination.name] = {"start": start, "duration": duration}
+        return MagicMock(returncode=0)
+
+    return fake_run
+
+
+def test_default_transcription_segment_seconds_is_halved(monkeypatch):
+    monkeypatch.delenv("TRANSCRIPTION_SEGMENT_SECONDS", raising=False)
+    get_settings.cache_clear()
+    assert Settings.from_environment().transcription_segment_seconds == 300
+    sample = Path(__file__).resolve().parents[1] / "env.sample"
+    assert "TRANSCRIPTION_SEGMENT_SECONDS=300" in sample.read_text(encoding="utf-8")
+    get_settings.cache_clear()
+
+
+def test_quality_checker_flags_saved_repetition_loops():
+    warnings = transcription.check_transcript_quality(LOOPING_TEXT, 300)
+    assert any(warning["code"] == "repeated_phrase" for warning in warnings)
+    assert transcription.check_transcript_quality(GENUINE_REPETITION, 120) == []
+
+
+def test_looping_segment_is_split_and_not_saved(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+    transcribed: list[tuple[str, float]] = []
+
+    def fake_transcribe(audio_path, language, custom_prompt=None):
+        duration = extracted[audio_path.name]["duration"]
+        transcribed.append((audio_path.name, duration))
+        if duration >= 300:
+            return LOOPING_TEXT
+        if extracted[audio_path.name]["start"] == 0:
+            return GOOD_FIRST_HALF
+        return GOOD_SECOND_HALF
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", side_effect=fake_transcribe),
+    ):
+        text, count = transcription._transcribe_file(normalized, 300, "zh-HK")
+
+    assert count == 1
+    assert LOOPING_TEXT not in text
+    assert "係啊，你係咪好細心啊？" not in text
+    assert GOOD_FIRST_HALF in text
+    assert GOOD_SECOND_HALF in text
+    assert extracted["segment-0000.mp3"]["duration"] == 300
+    split_durations = sorted(
+        info["duration"] for name, info in extracted.items() if name != "segment-0000.mp3"
+    )
+    assert split_durations == [150.0, 150.0]
+    assert any(duration == 300 for _, duration in transcribed)
+    assert sum(1 for _, duration in transcribed if duration == 150) == 2
+
+
+def test_output_token_limit_retries_segment_in_smaller_pieces(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+
+    def fake_transcribe(audio_path, language, custom_prompt=None):
+        duration = extracted[audio_path.name]["duration"]
+        if duration >= 300:
+            raise AppError(
+                "TRANSCRIPTION_OUTPUT_LIMIT",
+                "The transcription provider stopped because it reached the output token limit.",
+                502,
+            )
+        return GOOD_FIRST_HALF if extracted[audio_path.name]["start"] == 0 else GOOD_SECOND_HALF
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", side_effect=fake_transcribe),
+    ):
+        text, count = transcription._transcribe_file(normalized, 300, None)
+
+    assert count == 1
+    assert text == f"{GOOD_FIRST_HALF}\n{GOOD_SECOND_HALF}"
+    assert extracted["segment-0000-d1-a.mp3"] == {"start": 0.0, "duration": 150.0}
+    assert extracted["segment-0000-d1-b.mp3"] == {"start": 150.0, "duration": 150.0}
+
+
+def test_unrecoverable_loop_is_not_saved(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings(transcription_segment_seconds=60)),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", return_value=LOOPING_TEXT),
+        pytest.raises(AppError) as error,
+    ):
+        transcription._transcribe_file(normalized, 40, None)
+
+    assert error.value.code == "TRANSCRIPTION_LOOP_DETECTED"
+    assert min(info["duration"] for info in extracted.values()) <= transcription.MIN_RECOVERY_SEGMENT_SECONDS
+
+
+def test_gemini_max_tokens_is_treated_as_output_limit(tmp_path):
+    audio_path = tmp_path / "segment.mp3"
+    audio_path.write_bytes(b"audio")
+    payload = {
+        "candidates": [{
+            "finishReason": "MAX_TOKENS",
+            "content": {"parts": [{"text": LOOPING_TEXT}]},
+        }]
+    }
+    response = MagicMock()
+    response.read.return_value = json.dumps(payload).encode("utf-8")
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.urllib.request, "urlopen", return_value=response),
+        pytest.raises(AppError) as error,
+    ):
+        transcription._transcribe_gemini(audio_path, "zh-HK")
+
+    assert error.value.code == "TRANSCRIPTION_OUTPUT_LIMIT"
+
+
+def test_output_limit_does_not_fall_back_to_same_segment(tmp_path):
+    audio_path = tmp_path / "segment.mp3"
+    audio_path.write_bytes(b"audio")
+    with (
+        patch.object(
+            transcription,
+            "get_settings",
+            return_value=_settings(
+                transcription_api_endpoint="https://provider.example/v1/chat/completions",
+                transcription_api_key="fallback-key",
+            ),
+        ),
+        patch.object(
+            transcription,
+            "_transcribe_gemini",
+            side_effect=AppError("TRANSCRIPTION_OUTPUT_LIMIT", "limit", 502),
+        ),
+        patch.object(transcription, "_transcribe_segment_fallback") as fallback,
+        pytest.raises(AppError) as error,
+    ):
+        transcription._transcribe_segment(audio_path, None)
+
+    assert error.value.code == "TRANSCRIPTION_OUTPUT_LIMIT"
+    fallback.assert_not_called()
+
+
+def test_default_segment_length_splits_long_audio_into_300_second_pieces(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    extracted: dict[str, dict[str, float]] = {}
+
+    with (
+        patch.object(transcription, "get_settings", return_value=_settings()),
+        patch.object(transcription.subprocess, "run", side_effect=_ffmpeg_recorder(extracted)),
+        patch.object(transcription, "_transcribe_with_retries", return_value=GOOD_FIRST_HALF),
+    ):
+        text, count = transcription._transcribe_file(normalized, 600, None)
+
+    assert count == 2
+    assert extracted["segment-0000.mp3"] == {"start": 0.0, "duration": 300.0}
+    assert extracted["segment-0001.mp3"] == {"start": 300.0, "duration": 300.0}
+    assert text == f"{GOOD_FIRST_HALF}\n\n{GOOD_FIRST_HALF}"
