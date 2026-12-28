@@ -3,11 +3,12 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
 from google.cloud import tasks_v2, firestore
+from google.protobuf import duration_pb2
 from app.core.firestore import get_firestore_client
 from app.core.config import get_settings
 from app.core.errors import AppError
@@ -17,12 +18,41 @@ from app.core.media_processing import process_job_media
 JOB_COLLECTION = "jobs"
 IDEMPOTENCY_COLLECTION = "idempotency_keys"
 TERMINAL_STATES = frozenset({"completed", "partially_completed", "failed", "cancelled"})
+ACTIVE_PROCESSING_STATES = frozenset({"processing", "transcribing", "analyzing"})
 ALLOWED_JOB_TYPES = frozenset({"transcription", "transcription_analysis"})
+LEASE_SECONDS = 180
+HEARTBEAT_INTERVAL_SECONDS = 30
+# Cloud Run request timeout is 15 minutes; keep the task deadline slightly longer.
+TASK_DISPATCH_DEADLINE_SECONDS = 930
 logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _lease_is_active(document: dict[str, Any], now: datetime | None = None) -> bool:
+    expires = _as_datetime(document.get("lease_expires_at"))
+    return bool(expires and expires > (now or _now()))
+
+
+def _lease_fields(lease_id: str, now: datetime | None = None) -> dict[str, Any]:
+    stamped = now or _now()
+    return {
+        "lease_id": lease_id,
+        "lease_expires_at": stamped + timedelta(seconds=LEASE_SECONDS),
+        "heartbeat_at": stamped,
+    }
+
+
+def _clear_lease_fields() -> dict[str, Any]:
+    return {"lease_id": None, "lease_expires_at": None, "heartbeat_at": None}
 
 
 def _conditional_update(reference, updates: dict[str, Any], *, allowed_terminal: bool = False) -> dict[str, Any]:
@@ -40,6 +70,62 @@ def _conditional_update(reference, updates: dict[str, Any], *, allowed_terminal:
             return current
         transaction.update(reference, updates)
         return {**current, **updates}
+
+    return apply(transaction)
+
+
+def _claim_job(reference) -> dict[str, Any]:
+    """Claim a job for this worker unless another attempt still holds a live lease."""
+    client = get_firestore_client()
+    transaction = client.transaction()
+    lease_id = uuid4().hex
+
+    @firestore.transactional
+    def apply(transaction):
+        snapshot = reference.get(transaction=transaction)
+        if not snapshot.exists:
+            return {"_missing": True}
+        current = snapshot.to_dict() or {}
+        status = current.get("status")
+        if status == "cancelled" or status in TERMINAL_STATES:
+            return current
+        now = _now()
+        if status in ACTIVE_PROCESSING_STATES and _lease_is_active(current, now):
+            return {**current, "_already_running": True}
+        resume = bool(current.get("normalized_object_name") and current.get("duration_seconds"))
+        progress = current.get("progress") if resume and current.get("progress") else (25 if resume else 5)
+        updates = {
+            "status": "transcribing" if resume else "processing",
+            "step": "transcribing" if resume else "preparing_media",
+            "progress": progress,
+            "updated_at": now,
+            **_lease_fields(lease_id, now),
+        }
+        if not current.get("started_at"):
+            updates["started_at"] = now
+        transaction.update(reference, updates)
+        return {**current, **updates, "_lease_id": lease_id}
+
+    return apply(transaction)
+
+
+def refresh_job_lease(job_id: str, lease_id: str) -> bool:
+    """Extend the active worker lease. Returns False if this attempt no longer owns the job."""
+    client = get_firestore_client()
+    reference = client.collection(JOB_COLLECTION).document(job_id)
+    transaction = client.transaction()
+
+    @firestore.transactional
+    def apply(transaction):
+        snapshot = reference.get(transaction=transaction)
+        current = snapshot.to_dict() or {}
+        if not snapshot.exists or current.get("status") in TERMINAL_STATES:
+            return False
+        if current.get("lease_id") != lease_id:
+            return False
+        now = _now()
+        transaction.update(reference, {**_lease_fields(lease_id, now), "updated_at": now})
+        return True
 
     return apply(transaction)
 
@@ -65,7 +151,18 @@ def _job_view(document: dict[str, Any]) -> dict[str, Any]:
     for key in ("created_at", "updated_at", "started_at", "completed_at"):
         if result.get(key):
             result[key] = result[key].isoformat()
-    for key in ("owner_uid", "idempotency_key", "transcription_prompt", "summary_prompt"):
+    for key in (
+        "owner_uid",
+        "idempotency_key",
+        "transcription_prompt",
+        "summary_prompt",
+        "lease_id",
+        "lease_expires_at",
+        "heartbeat_at",
+        "_lease_id",
+        "_already_running",
+        "_missing",
+    ):
         result.pop(key, None)
     return result
 
@@ -174,6 +271,8 @@ async def enqueue_job(job_id: str) -> None:
     client = tasks_v2.CloudTasksClient()
     parent = client.queue_path(project, location, queue)
     payload = json.dumps({"job_id": job_id}).encode("utf-8")
+    deadline = duration_pb2.Duration()
+    deadline.FromSeconds(TASK_DISPATCH_DEADLINE_SECONDS)
     task = {
         "http_request": {
             "http_method": tasks_v2.HttpMethod.POST,
@@ -181,7 +280,8 @@ async def enqueue_job(job_id: str) -> None:
             "headers": {"Content-Type": "application/json"},
             "body": payload,
             "oidc_token": {"service_account_email": service_account, "audience": target_url},
-        }
+        },
+        "dispatch_deadline": deadline,
     }
     try:
         await asyncio.to_thread(client.create_task, request={"parent": parent, "task": task})
@@ -209,7 +309,7 @@ async def cancel_job(owner_uid: str, job_id: str) -> dict[str, Any]:
     document = snapshot.to_dict() or {}
     if document.get("status") in TERMINAL_STATES:
         return _job_view(document)
-    latest = await asyncio.to_thread(_conditional_update, snapshot.reference, {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now()}, allowed_terminal=False)
+    latest = await asyncio.to_thread(_conditional_update, snapshot.reference, {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now(), **_clear_lease_fields()}, allowed_terminal=False)
     return _job_view(latest)
 
 
@@ -225,19 +325,62 @@ async def execute_job(job_id: str) -> dict[str, Any]:
         return _job_view(document)
     if document.get("status") in TERMINAL_STATES:
         return _job_view(document)
-    claimed = await asyncio.to_thread(_conditional_update, reference, {"status": "processing", "step": "preparing_media", "progress": 5, "started_at": _now(), "updated_at": _now()})
-    if claimed.get("status") != "processing":
+    claimed = await asyncio.to_thread(_claim_job, reference)
+    if claimed.get("_missing"):
+        raise AppError("JOB_NOT_FOUND", "The job was not found.", 404)
+    if claimed.get("_already_running"):
+        logger.info("Skipping overlapping job attempt job_id=%s status=%s", job_id, claimed.get("status"))
+        raise AppError("JOB_ALREADY_RUNNING", "The job is already being processed.", 503, retryable=True)
+    if claimed.get("status") not in {"processing", "transcribing"}:
         return _job_view(claimed)
+    lease_id = claimed.get("_lease_id")
+    logger.info(
+        "Claimed job job_id=%s status=%s resume=%s",
+        job_id,
+        claimed.get("status"),
+        bool(claimed.get("normalized_object_name") and claimed.get("duration_seconds")),
+    )
     try:
-        result = await process_job_media(job_id)
+        result = await process_job_media(job_id, lease_id=lease_id)
     except AppError as exc:
+        if exc.code in {"JOB_ALREADY_RUNNING", "JOB_LEASE_LOST"}:
+            raise
+        if exc.code == "JOB_CANCELLED":
+            latest = await asyncio.to_thread(reference.get)
+            return _job_view(latest.to_dict() or claimed)
         if exc.retryable:
-            latest = await asyncio.to_thread(_conditional_update, reference, {"status": "dispatched", "step": "retry_wait", "retry_count": int(document.get("retry_count", 0)) + 1, "error_code": exc.code, "error_message": exc.message, "updated_at": _now()})
+            latest = await asyncio.to_thread(
+                _conditional_update,
+                reference,
+                {
+                    "status": "dispatched",
+                    "step": "retry_wait",
+                    "retry_count": int(document.get("retry_count", 0)) + 1,
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "updated_at": _now(),
+                    **_clear_lease_fields(),
+                },
+            )
             if latest.get("status") == "cancelled":
                 return _job_view(latest)
-        else:
-                return _job_view(latest)
-        raise
+            raise
+        latest = await asyncio.to_thread(
+            _conditional_update,
+            reference,
+            {
+                "status": "failed",
+                "step": "failed",
+                "progress": 100,
+                "error_code": exc.code,
+                "error_message": exc.message,
+                "completed_at": _now(),
+                "updated_at": _now(),
+                **_clear_lease_fields(),
+            },
+        )
+        logger.info("Job failed without retry job_id=%s error_code=%s", job_id, exc.code)
+        return _job_view(latest)
     except Exception:
         logger.exception("Unhandled job processing failure job_id=%s", job_id)
         latest = await asyncio.to_thread(
@@ -251,6 +394,7 @@ async def execute_job(job_id: str) -> dict[str, Any]:
                 "error_message": "An unexpected error occurred while processing this job.",
                 "completed_at": _now(),
                 "updated_at": _now(),
+                **_clear_lease_fields(),
             },
         )
         return _job_view(latest)

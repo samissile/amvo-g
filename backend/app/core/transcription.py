@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import logging
 import random
 import subprocess
 import time
@@ -13,6 +14,9 @@ from typing import Any
 
 from app.core.config import get_settings
 from app.core.errors import AppError
+
+
+logger = logging.getLogger(__name__)
 
 
 MAX_SEGMENTS = 300
@@ -315,6 +319,10 @@ def _transcribe_file(
     progress_callback=None,
     custom_prompt: str | None = None,
     quality_callback=None,
+    job_id: str | None = None,
+    completed_chunks: dict[int, str] | None = None,
+    segment_complete_callback=None,
+    should_stop=None,
 ) -> tuple[str, int]:
     settings = get_settings()
     segment_seconds = settings.transcription_segment_seconds
@@ -324,11 +332,18 @@ def _transcribe_file(
     if count > MAX_SEGMENTS:
         raise AppError("MEDIA_TOO_LONG", "Media exceeds the supported transcription segment count.", 413)
 
+    completed_chunks = completed_chunks or {}
     chunks: list[str] = []
     for index in range(count):
+        if should_stop and should_stop():
+            break
+        if index in completed_chunks:
+            chunks.append(completed_chunks[index])
+            continue
         start = index * segment_seconds
         segment_duration = min(segment_seconds, duration_seconds - start)
         segment_name = f"segment-{index:04d}.mp3"
+        logger.info("Transcription segment start job_id=%s segment=%s total=%s", job_id, index + 1, count)
         _extract_audio_segment(normalized_path, start, segment_duration, normalized_path.parent / segment_name)
         if progress_callback:
             progress_callback(index + 1, count)
@@ -344,6 +359,9 @@ def _transcribe_file(
         chunks.append(chunk)
         if quality_callback:
             quality_callback(index + 1, segment_warnings)
+        if segment_complete_callback:
+            segment_complete_callback(index + 1, chunk, segment_warnings)
+        logger.info("Transcription segment finish job_id=%s segment=%s total=%s", job_id, index + 1, count)
     return "\n\n".join(chunks), count
 
 
@@ -354,5 +372,21 @@ async def transcribe_file(
     progress_callback=None,
     custom_prompt: str | None = None,
     quality_callback=None,
+    job_id: str | None = None,
+    completed_chunks: dict[int, str] | None = None,
+    segment_complete_callback=None,
+    should_stop=None,
 ) -> tuple[str, int]:
-    return await asyncio.to_thread(_transcribe_file, normalized_path, duration_seconds, language, progress_callback, custom_prompt, quality_callback)
+    return await asyncio.to_thread(
+        _transcribe_file,
+        normalized_path,
+        duration_seconds,
+        language,
+        progress_callback,
+        custom_prompt,
+        quality_callback,
+        job_id,
+        completed_chunks,
+        segment_complete_callback,
+        should_stop,
+    )
