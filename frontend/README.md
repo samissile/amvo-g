@@ -17,6 +17,8 @@ The app supports account creation, sign-in/out, persistent browser-local Firebas
 
 ## Deploy
 
-`firebase.json` configures Firebase Hosting for the Vite `dist/` output. Build with `npm run build`, then deploy Hosting with the Firebase CLI after selecting the correct project. Set Vite environment variables at build time; Vite embeds them in public browser assets, so never put provider credentials or other secrets in frontend variables.
+`firebase.json` configures Firebase Hosting for the Vite `dist/` output. A push to `main` runs the repository root `cloudbuild.yaml`, which still deploys the Cloud Run API and also builds this app with the production `VITE_*` values and deploys `frontend/dist` to Hosting site `fluid-acrobat-472604-j1`.
 
-Configure the API origin and ensure the backend allows the deployed origin. Configure Cloud Storage CORS for the deployed origin and signed `PUT`/`GET` requests. See `backend/README.md` for the backend Cloud Run deployment and IAM checklist.
+For a manual Hosting deploy, set the same production Vite environment variables, run `npm run build`, then deploy Hosting with the Firebase CLI after selecting the correct project. Vite embeds those values in public browser assets, so never put provider credentials or other secrets in frontend variables. The production API base URL is `https://amvo-192366523185.asia-east1.run.app/api/v1`.
+
+Configure the API origin and ensure the backend allows the deployed origin. Configure Cloud Storage CORS for the deployed origin and signed `PUT`/`GET` requests. See `backend/README.md` for the backend Cloud Run deployment and IAM checklist. The Cloud Build runtime service account must be allowed to deploy Firebase Hosting.
