@@ -1,7 +1,50 @@
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.core import media_processing
+
+
+def test_prepare_media_normalizes_audio_to_16khz_96kbps_mono():
+    job = {"job_id": "job-norm", "owner_uid": "user-1"}
+    media = {"object_name": "users/user-1/media/source.m4a"}
+    commands: list[list[str]] = []
+
+    def fake_download(bucket, object_name, destination):
+        destination.write_bytes(b"source-bytes")
+
+    def fake_run(command):
+        commands.append(command)
+        if command[0] == "ffprobe":
+            return MagicMock(stdout='{"format": {"duration": "12.5", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}')
+        Path(command[-1]).write_bytes(b"normalized-mp3")
+        return MagicMock(stdout="")
+
+    bucket = MagicMock()
+    blob = MagicMock()
+    bucket.blob.return_value = blob
+    storage_client = MagicMock()
+    storage_client.bucket.return_value = bucket
+
+    with (
+        patch.object(media_processing, "get_settings", return_value=MagicMock(storage_bucket="bucket", firebase_project_id="project")),
+        patch.object(media_processing.storage, "Client", return_value=storage_client),
+        patch.object(media_processing, "_download", side_effect=fake_download),
+        patch.object(media_processing, "_run", side_effect=fake_run),
+    ):
+        result = media_processing._prepare(job, media)
+
+    ffmpeg = next(command for command in commands if command[0] == "ffmpeg")
+    assert "-vn" in ffmpeg
+    assert ffmpeg[ffmpeg.index("-ac") + 1] == "1"
+    assert ffmpeg[ffmpeg.index("-ar") + 1] == "16000"
+    assert ffmpeg[ffmpeg.index("-c:a") + 1] == "libmp3lame"
+    assert ffmpeg[ffmpeg.index("-b:a") + 1] == "96k"
+    assert "64k" not in ffmpeg
+    assert result["duration_seconds"] == 12.5
+    assert result["normalized_object_name"] == "users/user-1/jobs/job-norm/normalized/audio.mp3"
+    blob.upload_from_filename.assert_called_once()
+    assert blob.upload_from_filename.call_args.kwargs["content_type"] == "audio/mpeg"
 
 
 def test_retry_reuses_normalized_audio_and_completed_segments():

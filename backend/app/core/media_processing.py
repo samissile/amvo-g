@@ -109,7 +109,7 @@ def _prepare(job: dict[str, Any], media: dict[str, Any]) -> dict[str, Any]:
 
         _run([
             "ffmpeg", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
-            "-c:a", "libmp3lame", "-b:a", "64k", str(normalized),
+            "-c:a", "libmp3lame", "-b:a", "96k", str(normalized),
         ])
         normalized_object = f"users/{job['owner_uid']}/jobs/{job['job_id']}/normalized/audio.mp3"
         normalized_blob = bucket.blob(normalized_object)

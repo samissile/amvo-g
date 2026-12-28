@@ -37,6 +37,11 @@ def _write_normalized(tmp_path: Path) -> Path:
 
 def _ffmpeg_recorder(extracted: dict[str, dict[str, float]]):
     def fake_run(command, check=True, capture_output=True, timeout=180):
+        assert command[0] == "ffmpeg"
+        assert command[command.index("-c") + 1] == "copy"
+        assert "-ar" not in command
+        assert "-ac" not in command
+        assert "-b:a" not in command
         destination = Path(command[-1])
         start = float(command[command.index("-ss") + 1])
         duration = float(command[command.index("-t") + 1])
@@ -45,6 +50,28 @@ def _ffmpeg_recorder(extracted: dict[str, dict[str, float]]):
         return MagicMock(returncode=0)
 
     return fake_run
+
+
+def test_segment_extraction_stream_copies_normalized_audio(tmp_path):
+    normalized = _write_normalized(tmp_path)
+    destination = tmp_path / "segment-0000.mp3"
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(command, check=True, capture_output=True, timeout=180):
+        captured["command"] = command
+        destination.write_bytes(b"segment-bytes")
+        return MagicMock(returncode=0)
+
+    with patch.object(transcription.subprocess, "run", side_effect=fake_run):
+        transcription._extract_audio_segment(normalized, 12.5, 30, destination)
+
+    command = captured["command"]
+    assert command[0] == "ffmpeg"
+    assert command[command.index("-c") + 1] == "copy"
+    assert "-ar" not in command
+    assert "-ac" not in command
+    assert "-b:a" not in command
+    assert destination.read_bytes() == b"segment-bytes"
 
 
 def test_default_transcription_segment_seconds_is_halved(monkeypatch):
