@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -64,6 +65,32 @@ async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    # Do not echo submitted values; they may contain credentials or other sensitive data.
+    issues = [
+        {
+            "location": list(error.get("loc", ())),
+            "message": error.get("msg", "Invalid value."),
+            "type": error.get("type", "value_error"),
+        }
+        for error in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "code": "REQUEST_VALIDATION_FAILED",
+                "message": "The request did not match the expected format.",
+                "request_id": request_id,
+                "retryable": False,
+                "details": {"issues": issues},
+            }
+        },
+    )
+
+
 @app.exception_handler(Exception)
 async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
@@ -75,7 +102,7 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
                 "code": "INTERNAL_ERROR",
                 "message": "An unexpected error occurred.",
                 "request_id": request_id,
-                "retryable": True,
+                "retryable": False,
                 "details": {},
             }
         },

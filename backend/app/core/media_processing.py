@@ -129,6 +129,10 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
         return {"job_id": job_id, "status": updated.get("status")}
 
     bucket = storage.Client(project=get_settings().firebase_project_id).bucket(get_settings().storage_bucket)
+    segment_quality_warnings: list[dict[str, Any]] = []
+    def check_segment(current: int, warnings: list[dict[str, str]]) -> None:
+        for warning in warnings:
+            segment_quality_warnings.append({**warning, "segment": current})
     def update_progress(current: int, total: int) -> None:
         _conditional_update(job_snapshot.reference, {
             "status": "transcribing", "step": "transcribing",
@@ -146,12 +150,14 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
             job.get("language"),
             progress_callback=update_progress,
             custom_prompt=job.get("transcription_prompt"),
+            quality_callback=check_segment,
         )
+        quality_warnings = segment_quality_warnings
         text_path = Path(temp_dir) / "transcript.txt"
         json_path = Path(temp_dir) / "transcript.json"
         text_path.write_text(transcript, encoding="utf-8")
         json_path.write_text(
-            json.dumps({"text": transcript, "language": job.get("language"), "segments": segment_count}, ensure_ascii=False),
+            json.dumps({"text": transcript, "language": job.get("language"), "segments": segment_count, "quality_warnings": quality_warnings}, ensure_ascii=False),
             encoding="utf-8",
         )
         base = f"users/{job['owner_uid']}/jobs/{job_id}/transcript"
@@ -171,10 +177,7 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
             markdown_path = Path(temp_dir) / "analysis.md"
             analysis_path.write_text(json.dumps(analysis_result, ensure_ascii=False, indent=2), encoding="utf-8")
             markdown_path.write_text(
-                "# Summary\n\n" + analysis_result["summary"] + "\n\n## Topics\n" +
-                "\n".join(f"- {item}" for item in analysis_result["topics"]) +
-                "\n\n## Action items\n" + "\n".join(f"- {item}" for item in analysis_result["action_items"]) +
-                "\n\n## Entities\n" + "\n".join(f"- {item}" for item in analysis_result["entities"]) + "\n",
+                "# Summary\n\n" + analysis_result["summary"] + "\n",
                 encoding="utf-8",
             )
             analysis_base = f"users/{job['owner_uid']}/jobs/{job_id}/analysis"
@@ -188,7 +191,7 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
     completed = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {
         "status": status, "step": "completed", "progress": 100,
         "transcript_text_object": text_object, "transcript_json_object": json_object,
-        "transcript_segment_count": segment_count, "analysis_object": analysis_object,
+        "transcript_segment_count": segment_count, "transcript_quality_warnings": quality_warnings, "analysis_object": analysis_object,
         "analysis_markdown_object": analysis_markdown_object,
         "analysis_summary": analysis_result["summary"][:1000] if analysis_result else None,
         "completed_at": completed_at, "updated_at": completed_at,
@@ -202,7 +205,6 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
         "duration_seconds": result["duration_seconds"],
         "transcript_text_object": text_object,
         "transcript_json_object": json_object,
-        "transcript_segment_count": segment_count,
-        "analysis_object": analysis_object,
+                "transcript_segment_count": segment_count, "transcript_quality_warnings": quality_warnings, "analysis_object": analysis_object,
         "analysis_markdown_object": analysis_markdown_object,
     }

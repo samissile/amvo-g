@@ -17,6 +17,32 @@ from app.core.errors import AppError
 
 MAX_SEGMENTS = 300
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
+MAX_QUALITY_REPROCESS_ATTEMPTS = 2
+
+
+def check_transcript_quality(text: str, duration_seconds: float | None = None) -> list[dict[str, str]]:
+    """Local deterministic checks; transcript text is never sent to an AI service."""
+    import re
+
+    normalized = re.sub(r"\s+", " ", text).strip()
+    tokens = re.findall(r"[\w\u3400-\u9fff]+", normalized.casefold())
+    warnings: list[dict[str, str]] = []
+    repeated = None
+    for width in range(2, min(9, len(tokens) // 3 + 1)):
+        counts: dict[tuple[str, ...], int] = {}
+        for start in range(len(tokens) - width + 1):
+            phrase = tuple(tokens[start:start + width])
+            counts[phrase] = counts.get(phrase, 0) + 1
+        candidates = [(phrase, count) for phrase, count in counts.items() if count >= 5]
+        if candidates:
+            repeated = max(candidates, key=lambda item: item[1])
+            break
+    if repeated:
+        phrase, count = repeated
+        warnings.append({"code": "repeated_phrase", "severity": "warning", "message": f'A phrase repeats {count} times: “{" ".join(phrase)}”. Review this segment for transcription looping.'})
+    if duration_seconds and duration_seconds > 60 and len(tokens) >= 8 and len(tokens) / (duration_seconds / 60) < 8:
+        warnings.append({"code": "possibly_truncated", "severity": "warning", "message": "This segment is unusually short for its audio duration; it may be incomplete."})
+    return warnings
 
 
 def _transcribe_gemini(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
@@ -138,6 +164,7 @@ def _transcribe_file(
     language: str | None,
     progress_callback=None,
     custom_prompt: str | None = None,
+    quality_callback=None,
 ) -> tuple[str, int]:
     settings = get_settings()
     segment_seconds = settings.transcription_segment_seconds
@@ -164,7 +191,21 @@ def _transcribe_file(
             raise AppError("TRANSCRIPTION_SEGMENT_EMPTY", "An audio segment was empty.", 422)
         if progress_callback:
             progress_callback(index + 1, count)
-        chunks.append(_transcribe_with_retries(segment, language, custom_prompt))
+        segment_duration = min(segment_seconds, duration_seconds - start)
+        chunk = _transcribe_with_retries(segment, language, custom_prompt)
+        segment_warnings = check_transcript_quality(chunk, segment_duration)
+        for _ in range(MAX_QUALITY_REPROCESS_ATTEMPTS):
+            if not segment_warnings:
+                break
+            retry_prompt = (custom_prompt.strip() + "\n\n" if custom_prompt and custom_prompt.strip() else "") + (
+                "Re-transcribe this audio segment carefully. Check that the transcript covers the entire segment and does not contain accidental repeated phrases. "
+                "Preserve repetitions that are genuinely spoken. Return only the transcript."
+            )
+            chunk = _transcribe_with_retries(segment, language, retry_prompt)
+            segment_warnings = check_transcript_quality(chunk, segment_duration)
+        chunks.append(chunk)
+        if quality_callback:
+            quality_callback(index + 1, segment_warnings)
     return "\n\n".join(chunks), count
 
 
@@ -174,5 +215,6 @@ async def transcribe_file(
     language: str | None,
     progress_callback=None,
     custom_prompt: str | None = None,
+    quality_callback=None,
 ) -> tuple[str, int]:
-    return await asyncio.to_thread(_transcribe_file, normalized_path, duration_seconds, language, progress_callback, custom_prompt)
+    return await asyncio.to_thread(_transcribe_file, normalized_path, duration_seconds, language, progress_callback, custom_prompt, quality_callback)

@@ -59,3 +59,23 @@ def test_execute_job_resolves_firestore_before_processing():
     assert job_ref.update.call_args.args[0]["status"] == "processing"
     process_media.assert_awaited_once_with(job_id)
     assert result == {"job_id": job_id, "status": "completed"}
+
+
+def test_execute_job_marks_unexpected_processing_error_failed():
+    client = MagicMock()
+    job_id = "test-job-unexpected-error"
+    job_ref = client.collection.return_value.document.return_value
+    snapshot = job_ref.get.return_value
+    snapshot.exists = True
+    snapshot.to_dict.return_value = {"job_id": job_id, "status": "dispatched"}
+
+    with (
+        patch.object(jobs, "get_firestore_client", return_value=client),
+        patch.object(jobs, "process_job_media", new_callable=AsyncMock, side_effect=RuntimeError("sensitive detail")),
+        patch.object(jobs, "_conditional_update", side_effect=lambda reference, updates: updates),
+    ):
+        result = asyncio.run(jobs.execute_job(job_id))
+
+    assert result["status"] == "failed"
+    assert result["error_code"] == "INTERNAL_ERROR"
+    assert "sensitive detail" not in result["error_message"]

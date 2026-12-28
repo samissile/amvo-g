@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -17,6 +18,7 @@ JOB_COLLECTION = "jobs"
 IDEMPOTENCY_COLLECTION = "idempotency_keys"
 TERMINAL_STATES = frozenset({"completed", "partially_completed", "failed", "cancelled"})
 ALLOWED_JOB_TYPES = frozenset({"transcription", "transcription_analysis"})
+logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -234,9 +236,23 @@ async def execute_job(job_id: str) -> dict[str, Any]:
             if latest.get("status") == "cancelled":
                 return _job_view(latest)
         else:
-            latest = await asyncio.to_thread(_conditional_update, reference, {"status": "failed", "step": "failed", "progress": 100, "error_code": exc.code, "error_message": exc.message, "completed_at": _now(), "updated_at": _now()})
-            if latest.get("status") == "cancelled":
                 return _job_view(latest)
         raise
+    except Exception:
+        logger.exception("Unhandled job processing failure job_id=%s", job_id)
+        latest = await asyncio.to_thread(
+            _conditional_update,
+            reference,
+            {
+                "status": "failed",
+                "step": "failed",
+                "progress": 100,
+                "error_code": "INTERNAL_ERROR",
+                "error_message": "An unexpected error occurred while processing this job.",
+                "completed_at": _now(),
+                "updated_at": _now(),
+            },
+        )
+        return _job_view(latest)
     document.update(result)
     return _job_view(document)
