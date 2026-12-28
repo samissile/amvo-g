@@ -120,6 +120,7 @@ def _transcribe_segment(audio_path: Path, language: str | None, custom_prompt: s
     raise AppError("TRANSCRIPTION_NOT_CONFIGURED", "Configure GEMINI_API_KEY or a fallback transcription endpoint and key.", 503)
 
 
+def _transcribe_with_retries(audio_path: Path, language: str | None, custom_prompt: str | None = None) -> str:
     attempts = max(1, get_settings().transcription_max_retries)
     for attempt in range(attempts):
         try:

@@ -1,4 +1,4 @@
-:root { font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #e7edf6; background: #0b1220; font-synthesis: none; color-scheme: dark; }
+:root { font-family: Inter, "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", "WenQuanYi Micro Hei", ui-sans-serif, system-ui, sans-serif; color: #e7edf6; background: #0b1220; font-synthesis: none; color-scheme: dark; }
 * { box-sizing: border-box; }
 html { min-width: 320px; scroll-behavior: smooth; }
 body { margin: 0; min-width: 320px; background: radial-gradient(ellipse at 50% -20%, #203653 0, #0b1220 58%); }
