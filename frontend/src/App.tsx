@@ -17,7 +17,9 @@ const audioMimeTypes: Record<string, string> = {
   amr: 'audio/amr', caf: 'audio/x-caf', mka: 'audio/x-matroska', mkv: 'video/x-matroska',
 };
 function getUploadContentType(file: File): string {
-  if (file.type && file.type !== 'application/octet-stream') return file.type;
+  const browserType = file.type.trim().toLowerCase();
+  if (browserType === 'audio/x-m4a' || browserType === 'audio/m4a') return 'audio/mp4';
+  if (browserType && browserType !== 'application/octet-stream') return browserType;
   const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
   return audioMimeTypes[extension] ?? 'application/octet-stream';
 }

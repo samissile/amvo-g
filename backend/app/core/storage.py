@@ -61,6 +61,8 @@ def _safe_filename(filename: str) -> str:
 def _validate_upload_request(filename: str, content_type: str, size_bytes: int) -> tuple[str, str]:
     safe_name = _safe_filename(filename)
     content_type = content_type.strip().lower()
+    if content_type in {"audio/x-m4a", "audio/m4a"}:
+        content_type = "audio/mp4"
     if content_type not in ALLOWED_CONTENT_TYPES:
         raise AppError(
             "UNSUPPORTED_MEDIA_TYPE",
