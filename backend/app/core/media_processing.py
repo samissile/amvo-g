@@ -166,7 +166,7 @@ async def process_job_media(job_id: str) -> dict[str, Any]:
             analysis_state = await asyncio.to_thread(_conditional_update, job_snapshot.reference, {"status": "analyzing", "step": "analyzing", "progress": 80, "updated_at": datetime.now(timezone.utc)})
             if analysis_state.get("status") != "analyzing":
                 return {"job_id": job_id, "status": analysis_state.get("status")}
-            analysis_result = await analyze_transcript(transcript, job.get("analysis_profile"), job.get("summary_prompt"))
+            analysis_result = await analyze_transcript(transcript, job.get("analysis_profile"), job.get("summary_prompt"), media.get("filename"))
             analysis_path = Path(temp_dir) / "analysis.json"
             markdown_path = Path(temp_dir) / "analysis.md"
             analysis_path.write_text(json.dumps(analysis_result, ensure_ascii=False, indent=2), encoding="utf-8")

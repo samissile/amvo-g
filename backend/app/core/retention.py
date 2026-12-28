@@ -1,4 +1,3 @@
-"""Best-effort seven-day retention for jobs and their Cloud Storage objects."""
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
@@ -33,6 +32,7 @@ def _cleanup_expired() -> int:
                     blob.delete()
                 except Exception:
                     logger.exception("Could not delete expired artifact %s", blob.name)
+        media_id = job.get("media_id")
         if media_id:
             other_jobs = list(db.collection("jobs").where("media_id", "==", media_id).limit(2).stream())
             shared = any(item.id != snap.id for item in other_jobs)
@@ -60,4 +60,4 @@ async def retention_loop() -> None:
                 logger.info("Seven-day retention deleted %d expired jobs", count)
         except Exception:
             logger.exception("Seven-day job retention pass failed")
-        await asyncio.sleep(3600)
+        await asyncio.sleep(86400)
