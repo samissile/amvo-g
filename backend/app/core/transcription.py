@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from app.core.config import get_settings
+from app.core.config import DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS, get_settings
 from app.core.errors import AppError
 
 
@@ -24,7 +24,6 @@ MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_QUALITY_REPROCESS_ATTEMPTS = 2
 MIN_RECOVERY_SEGMENT_SECONDS = 30
 MAX_RECOVERY_SPLIT_DEPTH = 8
-DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS = 30
 OUTPUT_LIMIT_FINISH_REASONS = frozenset({"MAX_TOKENS", "LENGTH", "length"})
 SEGMENT_TIMEOUT_CODE = "TRANSCRIPTION_SEGMENT_TIMEOUT"
 
@@ -433,27 +432,29 @@ def _transcribe_file(
         _extract_audio_segment(normalized_path, start, segment_duration, normalized_path.parent / segment_name)
         if progress_callback:
             progress_callback(index + 1, count)
-        deadline = time.monotonic() + timeout_seconds
-        try:
-            chunk, segment_warnings = _transcribe_audio_range(
-                normalized_path,
-                start,
-                segment_duration,
-                language,
-                custom_prompt,
-                segment_name,
-                already_extracted=True,
-                deadline=deadline,
-            )
-        except AppError as exc:
-            if exc.code != SEGMENT_TIMEOUT_CODE:
-                raise
-            logger.warning(
-                "Transcription segment timed out job_id=%s segment=%s total=%s",
-                job_id,
-                index + 1,
-                count,
-            )
+        for attempt in range(1, 3):
+            try:
+                chunk, segment_warnings = _transcribe_audio_range(
+                    normalized_path,
+                    start,
+                    segment_duration,
+                    language,
+                    custom_prompt,
+                    segment_name,
+                    already_extracted=True,
+                    deadline=time.monotonic() + timeout_seconds,
+                )
+                break
+            except AppError as exc:
+                if exc.code != SEGMENT_TIMEOUT_CODE:
+                    raise
+                logger.warning(
+                    "Transcription segment timed out; retrying once job_id=%s segment=%s total=%s",
+                    job_id,
+                    index + 1,
+                    count,
+                )
+        else:
             chunk = _skipped_segment_text(index + 1, timeout_seconds)
             segment_warnings = [_skipped_segment_warning(timeout_seconds)]
         chunks.append(chunk)

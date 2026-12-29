@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.core.config import Settings, get_settings
+from app.core.config import DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS, Settings, get_settings
 from app.core.errors import AppError
 from app.core import transcription
 
@@ -19,7 +19,7 @@ GENUINE_REPETITION = "好，好，好。我哋繼續。拍手，拍手。"
 def _settings(**overrides):
     values = {
         "transcription_segment_seconds": 300,
-        "transcription_segment_timeout_seconds": 30,
+        "transcription_segment_timeout_seconds": DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS,
         "transcription_max_retries": 1,
         "gemini_api_key": "test-gemini-key",
         "gemini_transcription_model": "gemini-2.5-flash",
@@ -82,8 +82,8 @@ def test_default_transcription_segment_seconds_is_halved(monkeypatch):
     assert Settings.from_environment().transcription_segment_seconds == 300
     sample = Path(__file__).resolve().parents[1] / "env.sample"
     assert "TRANSCRIPTION_SEGMENT_SECONDS=300" in sample.read_text(encoding="utf-8")
-    assert Settings.from_environment().transcription_segment_timeout_seconds == 30
-    assert "TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS=30" in sample.read_text(encoding="utf-8")
+        assert Settings.from_environment().transcription_segment_timeout_seconds == 20
+    assert "TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS=20" in sample.read_text(encoding="utf-8")
     get_settings.cache_clear()
 
 
@@ -284,7 +284,7 @@ def _gemini_response(text: str):
     return response
 
 
-def test_slow_segment_timeout_skips_to_next_segment(tmp_path):
+def test_slow_segment_timeout_retries_once_then_skips(tmp_path):
     normalized = _write_normalized(tmp_path)
     extracted: dict[str, dict[str, float]] = {}
     persisted: list[tuple[int, str, list[dict[str, str]]]] = []
@@ -295,7 +295,7 @@ def test_slow_segment_timeout_skips_to_next_segment(tmp_path):
     def fake_urlopen(request, timeout=None):
         calls["count"] += 1
         timeouts.append(timeout)
-        if calls["count"] == 1:
+                if calls["count"] <= 2:
             time.sleep(0.08)
             return _gemini_response(GOOD_FIRST_HALF)
         return _gemini_response(GOOD_SECOND_HALF)
@@ -323,8 +323,9 @@ def test_slow_segment_timeout_skips_to_next_segment(tmp_path):
     assert skipped in text
     assert GOOD_FIRST_HALF not in text
     assert GOOD_SECOND_HALF in text
-    assert calls["count"] == 2
+        assert calls["count"] == 3
     assert timeouts[0] <= 0.05
+    assert timeouts[1] <= 0.05
     assert persisted[0][0] == 1
     assert persisted[0][1] == skipped
     assert persisted[0][2][0]["code"] == "segment_timeout"
@@ -381,7 +382,7 @@ def test_segment_timeout_does_not_retry_or_fall_back(tmp_path):
 def test_resume_does_not_rerun_persisted_timed_out_segment(tmp_path):
     normalized = _write_normalized(tmp_path)
     extracted: dict[str, dict[str, float]] = {}
-    skipped = transcription._skipped_segment_text(1, 30)
+    skipped = transcription._skipped_segment_text(1, DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS)
 
     with (
         patch.object(transcription, "get_settings", return_value=_settings()),

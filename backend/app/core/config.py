@@ -5,6 +5,9 @@ import os
 from dataclasses import dataclass
 
 
+DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS = 20
+
+
 @dataclass(frozen=True)
 class Settings:
     app_name: str
@@ -66,7 +69,7 @@ class Settings:
             transcription_api_key=os.getenv("TRANSCRIPTION_API_KEY"),
             transcription_model=os.getenv("TRANSCRIPTION_MODEL", "gemini-2.5-flash"),
             transcription_segment_seconds=int(os.getenv("TRANSCRIPTION_SEGMENT_SECONDS", "300")),
-            transcription_segment_timeout_seconds=float(os.getenv("TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS", "30")),
+            transcription_segment_timeout_seconds=float(os.getenv("TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS", str(DEFAULT_SEGMENT_TRANSCRIPTION_TIMEOUT_SECONDS))),
             transcription_max_retries=int(os.getenv("TRANSCRIPTION_MAX_RETRIES", "3")),
             analysis_api_endpoint=os.getenv("ANALYSIS_API_ENDPOINT"),
             analysis_api_key=os.getenv("ANALYSIS_API_KEY"),
