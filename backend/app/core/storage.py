@@ -90,7 +90,12 @@ def _validate_upload_request(filename: str, content_type: str, size_bytes: int) 
     return safe_name, content_type
 
 
-def _signed_url(blob: storage.Blob, method: str, content_type: str | None = None) -> str:
+def _signed_url(
+    blob: storage.Blob,
+    method: str,
+    content_type: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> str:
     kwargs: dict[str, Any] = {
         "version": "v4",
         "expiration": timedelta(minutes=15),
@@ -98,6 +103,8 @@ def _signed_url(blob: storage.Blob, method: str, content_type: str | None = None
     }
     if content_type:
         kwargs["content_type"] = content_type
+    if headers:
+        kwargs["headers"] = headers
     try:
         # Providing both an access token and signer email uses IAM signBlob, not a local key.
         credentials, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
@@ -135,12 +142,21 @@ async def create_upload_session(owner_uid: str, filename: str, content_type: str
     }
     client = get_firestore_client()
     await asyncio.to_thread(client.collection(UPLOAD_SESSION_COLLECTION).document(session_id).set, document)
+    upload_headers = {
+        "Content-Type": normalized_type,
+        "x-goog-content-length-range": f"1,{size_bytes}",
+    }
     return {
         "session_id": session_id,
         "object_name": object_name,
-        "upload_url": _signed_url(blob, "PUT", normalized_type),
+        "upload_url": _signed_url(
+            blob,
+            "PUT",
+            normalized_type,
+            headers={"x-goog-content-length-range": upload_headers["x-goog-content-length-range"]},
+        ),
         "method": "PUT",
-        "headers": {"Content-Type": normalized_type},
+        "headers": upload_headers,
         "expires_at": expires_at.isoformat(),
         "max_bytes": MAX_UPLOAD_BYTES,
     }

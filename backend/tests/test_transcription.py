@@ -82,7 +82,7 @@ def test_default_transcription_segment_seconds_is_halved(monkeypatch):
     assert Settings.from_environment().transcription_segment_seconds == 300
     sample = Path(__file__).resolve().parents[1] / "env.sample"
     assert "TRANSCRIPTION_SEGMENT_SECONDS=300" in sample.read_text(encoding="utf-8")
-        assert Settings.from_environment().transcription_segment_timeout_seconds == 20
+    assert Settings.from_environment().transcription_segment_timeout_seconds == 20
     assert "TRANSCRIPTION_SEGMENT_TIMEOUT_SECONDS=20" in sample.read_text(encoding="utf-8")
     get_settings.cache_clear()
 
@@ -295,7 +295,7 @@ def test_slow_segment_timeout_retries_once_then_skips(tmp_path):
     def fake_urlopen(request, timeout=None):
         calls["count"] += 1
         timeouts.append(timeout)
-                if calls["count"] <= 2:
+        if calls["count"] <= 2:
             time.sleep(0.08)
             return _gemini_response(GOOD_FIRST_HALF)
         return _gemini_response(GOOD_SECOND_HALF)
@@ -323,7 +323,7 @@ def test_slow_segment_timeout_retries_once_then_skips(tmp_path):
     assert skipped in text
     assert GOOD_FIRST_HALF not in text
     assert GOOD_SECOND_HALF in text
-        assert calls["count"] == 3
+    assert calls["count"] == 3
     assert timeouts[0] <= 0.05
     assert timeouts[1] <= 0.05
     assert persisted[0][0] == 1

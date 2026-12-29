@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from app.core.agent_auth import AgentPrincipal, get_current_agent, require_agent_scope
 from app.core.artifacts import create_job_artifact_url
 from app.core.auth import CurrentUser, get_current_user
-from app.core.jobs import cancel_job, create_job, execute_job, get_job, _job_view
+from app.core.jobs import cancel_job, create_job, execute_job, get_job, list_jobs
 from app.core.worker_auth import verify_cloud_tasks_request
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -27,11 +27,7 @@ async def _create(owner_uid: str, body: CreateJobRequest, idempotency_key: str |
 
 @router.get("")
 async def list_browser_jobs(user: CurrentUser = Depends(get_current_user)) -> dict:
-    from app.core.firestore import get_firestore_client
-    snapshots = get_firestore_client().collection("jobs").where("owner_uid", "==", user.uid).stream()
-    items = [_job_view(item.to_dict() or {}) for item in snapshots]
-    items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
-    return {"jobs": items[:100]}
+    return {"jobs": await list_jobs(user.uid)}
 
 
 @router.post("", status_code=201)
@@ -60,6 +56,12 @@ async def browser_job_artifact(
 @router.post("/{job_id}/cancel")
 async def cancel_browser_job(job_id: str, user: CurrentUser = Depends(get_current_user)) -> dict:
     return await cancel_job(user.uid, job_id)
+
+
+@agent_router.get("")
+async def list_agent_jobs(agent: AgentPrincipal = Depends(get_current_agent)) -> dict:
+    require_agent_scope(agent, "jobs:read")
+    return {"jobs": await list_jobs(agent.owner_uid)}
 
 
 @agent_router.post("", status_code=201)

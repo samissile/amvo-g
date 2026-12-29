@@ -1,30 +1,35 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { browserLocalPersistence, createUserWithEmailAndPassword, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut, User } from 'firebase/auth';
+import { browserLocalPersistence, onAuthStateChanged, sendPasswordResetEmail, setPersistence, signInWithEmailAndPassword, signOut, User } from 'firebase/auth';
 import { auth } from './firebase';
 import { apiRequest, uploadToSignedUrl } from './api';
 import './styles.css';
 
 type Job = { job_id: string; media_id?: string; filename?: string; size_bytes?: number; duration_seconds?: number; status: string; step: string; progress: number; error_message?: string | null; created_at?: string; transcript_quality_warnings?: Array<{ code: string; severity: string; message: string; segment?: number }>; transcript_text_object?: string | null; transcript_json_object?: string | null; analysis_object?: string | null; analysis_markdown_object?: string | null };
-type UploadSession = { session_id: string; upload_url: string; headers: { 'Content-Type': string } };
+type UploadSession = { session_id: string; upload_url: string; headers: Record<string, string> };
 type Media = { media_id: string };
 type AgentCredential = { key_id: string; name: string; scopes: string[]; created_at: string | null; expires_at: string | null; revoked_at: string | null; last_used_at: string | null; key_hint: string };
 type CreatedAgentKey = { key: string; warning: string; credential: AgentCredential };
+const allowedContentTypes = new Set([
+  'audio/mpeg', 'audio/mp4', 'audio/wav', 'audio/x-wav', 'audio/aac', 'audio/flac',
+  'audio/ogg', 'audio/opus', 'audio/webm', 'video/mp4', 'video/webm', 'video/quicktime',
+  'video/x-matroska',
+]);
 const audioMimeTypes: Record<string, string> = {
-  mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'audio/mp4', wav: 'audio/wav',
-  aac: 'audio/aac', flac: 'audio/flac', ogg: 'audio/ogg', opus: 'audio/opus',
-  webm: 'audio/webm', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
-  amr: 'audio/amr', caf: 'audio/x-caf', mka: 'audio/x-matroska', mkv: 'video/x-matroska',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'video/mp4', wav: 'audio/wav',
+  aac: 'audio/aac', flac: 'audio/flac', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/opus',
+  webm: 'audio/webm', mov: 'video/quicktime', mkv: 'video/x-matroska',
 };
+const filePickerAccept = 'audio/mpeg,audio/mp4,audio/wav,audio/x-wav,audio/aac,audio/flac,audio/ogg,audio/opus,audio/webm,video/mp4,video/webm,video/quicktime,video/x-matroska,.mp3,.m4a,.mp4,.wav,.aac,.flac,.ogg,.oga,.opus,.webm,.mov,.mkv';
 function getUploadContentType(file: File): string {
   const browserType = file.type.trim().toLowerCase();
   if (browserType === 'audio/x-m4a' || browserType === 'audio/m4a') return 'audio/mp4';
-  if (browserType && browserType !== 'application/octet-stream') return browserType;
+  if (allowedContentTypes.has(browserType)) return browserType;
   const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
   return audioMimeTypes[extension] ?? 'application/octet-stream';
 }
 const formatBytes = (bytes?: number) => bytes == null ? 'Size unavailable' : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 const formatDuration = (seconds?: number) => seconds == null ? 'Duration pending' : `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-const agentScopes = ['media:read', 'media:write', 'jobs:read', 'jobs:write', 'transcripts:read', 'analysis:write', 'exports:read', 'webhooks:write'];
+const agentScopes = ['media:read', 'media:write', 'jobs:read', 'jobs:write', 'exports:read', 'webhooks:write'];
 const terminal = ['completed', 'partially_completed', 'failed', 'cancelled'];
 const downloadFiles: Array<{ artifact: string; label: string; field: keyof Job }> = [
   { artifact: 'transcript', label: 'Transcript (.txt)', field: 'transcript_text_object' },
@@ -40,10 +45,11 @@ function DownloadMenu({ job, onDownload }: { job: Job; onDownload: (jobId: strin
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [message, setMessage] = useState('Choose an audio or video file to begin.');
@@ -57,7 +63,7 @@ export default function App() {
   const [settingsMessage, setSettingsMessage] = useState('');
   const [agentKeys, setAgentKeys] = useState<AgentCredential[]>([]);
   const [agentName, setAgentName] = useState('My AI agent');
-  const [selectedScopes, setSelectedScopes] = useState<string[]>(['media:read', 'jobs:read', 'transcripts:read']);
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(['media:read', 'jobs:read']);
   const [newAgentKey, setNewAgentKey] = useState('');
   const [agentError, setAgentError] = useState('');
   const [agentBusy, setAgentBusy] = useState(false);
@@ -71,12 +77,25 @@ export default function App() {
   }, []);
 
   async function authenticate(event: FormEvent) {
-    event.preventDefault(); setAuthError('');
+    event.preventDefault(); setAuthError(''); setAuthNotice('');
     try {
       await setPersistence(auth, browserLocalPersistence);
-      if (authMode === 'register') await createUserWithEmailAndPassword(auth, email, password);
-      else await signInWithEmailAndPassword(auth, email, password);
+      await signInWithEmailAndPassword(auth, email, password);
     } catch (error) { setAuthError(error instanceof Error ? error.message : 'Authentication failed.'); }
+  }
+
+  async function resetPassword() {
+    setAuthError(''); setAuthNotice('');
+    if (!email.trim()) { setAuthError('Enter the email for this account.'); return; }
+    setResetBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, email.trim());
+    } catch {
+      // Do not reveal whether the email is registered.
+    } finally {
+      setResetBusy(false);
+      setAuthNotice('If an account exists for that email, a password reset message has been sent.');
+    }
   }
 
   useEffect(() => {
@@ -119,7 +138,7 @@ export default function App() {
     try {
       const idToken = await user.getIdToken();
       const session = await apiRequest<UploadSession>('/media/uploads', idToken, { method: 'POST', body: JSON.stringify({ filename: file.name, content_type: getUploadContentType(file), size_bytes: file.size }) });
-      await uploadToSignedUrl(session.upload_url, file, session.headers['Content-Type'], setUploadProgress);
+      await uploadToSignedUrl(session.upload_url, file, session.headers, setUploadProgress);
       const media = await apiRequest<Media>(`/media/uploads/${session.session_id}/confirm`, idToken, { method: 'POST' });
       const created = await apiRequest<Job>('/jobs', idToken, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ media_id: media.media_id, job_type: 'transcription_analysis' }) });
       setJob({ ...created, media_id: media.media_id, filename: file.name, size_bytes: file.size }); setMessage('Upload complete. Your job is queued.');
@@ -174,7 +193,7 @@ export default function App() {
   }
 
   if (!authReady) return <main className="shell"><p role="status">Restoring your secure session…</p></main>;
-  if (!user) return <main className="shell auth-shell"><section className="card"><p className="eyebrow">AMVO AI</p><h1>Private media intelligence.</h1><form onSubmit={authenticate} className="auth-form"><label>Email<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label>Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={6} required value={password} onChange={(event) => setPassword(event.target.value)} /></label><button type="submit">{authMode === 'login' ? 'Sign in' : 'Create account'}</button></form><button className="link-button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'login' ? 'New here? Create an account' : 'Already registered? Sign in'}</button>{authError && <p className="error" role="alert">{authError}</p>}</section></main>;
+  if (!user) return <main className="shell auth-shell"><section className="card"><p className="eyebrow">AMVO AI</p><h1>Private media intelligence.</h1><form onSubmit={authenticate} className="auth-form"><label>Email<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label>Password<input type="password" autoComplete="current-password" minLength={6} required value={password} onChange={(event) => setPassword(event.target.value)} /></label><button type="submit">Sign in</button></form><button type="button" className="link-button" disabled={resetBusy} onClick={() => void resetPassword()}>{resetBusy ? 'Sending reset email…' : 'Forgot password?'}</button>{authNotice && <p className="hint" role="status">{authNotice}</p>}{authError && <p className="error" role="alert">{authError}</p>}</section></main>;
 
-  return <main className="shell"><header className="topbar"><div><p className="eyebrow">AMVO AI / workspace</p><h1>Transcribe and understand.</h1><p className="muted">Signed in as {user.email ?? user.uid}</p></div><div><button className="secondary" onClick={() => setSettingsOpen(!settingsOpen)}>{settingsOpen ? 'Close settings' : 'Settings'}</button> <button className="secondary" onClick={() => void signOut(auth)}>Sign out</button></div></header>{settingsOpen && <><section className="card"><h2>Personal prompts</h2><p className="muted">Leave either prompt blank to use its built-in default. Changes apply to new jobs.</p><form className="key-form" onSubmit={(event) => void saveSettings(event)}><label>Transcription prompt<textarea rows={5} value={transcriptionPrompt} onChange={(event) => setTranscriptionPrompt(event.target.value)} /></label><label>Summary prompt<textarea rows={8} value={summaryPrompt} onChange={(event) => setSummaryPrompt(event.target.value)} /></label><button>Save prompts</button><p role="status">{settingsMessage}</p></form></section><section className="card"><h2>API management</h2><form className="key-form" onSubmit={(event) => { event.preventDefault(); void createAgentKey(); }}><label>Key name<input required maxLength={80} value={agentName} onChange={(event) => setAgentName(event.target.value)} /></label><fieldset><legend>Permissions</legend><div className="scope-grid">{agentScopes.map((scope) => <label key={scope}><input type="checkbox" checked={selectedScopes.includes(scope)} onChange={(event) => setSelectedScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))} />{scope}</label>)}</div></fieldset><button disabled={agentBusy || selectedScopes.length === 0}>{agentBusy ? 'Working…' : 'Generate API key'}</button></form>{newAgentKey && <div className="key-reveal" role="status"><strong>Copy this key now — it cannot be viewed again.</strong><div className="key-copy"><code>{newAgentKey}</code><button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newAgentKey)}>Copy key</button></div></div>}{agentError && <p className="error" role="alert">{agentError}</p>}{agentKeys.length > 0 && <div className="key-list">{agentKeys.map((key) => <div className="key-item" key={key.key_id}><div><strong>{key.name}</strong><p className="hint">amvo_agent_…{key.key_hint} · {key.scopes.join(', ')}</p><span className={key.revoked_at ? 'error' : 'status'}>{key.revoked_at ? 'Revoked' : 'Active'}</span>{key.last_used_at && <span className="hint"> · Last used {new Date(key.last_used_at).toLocaleString()}</span>}</div><button className="secondary" disabled={busy || !!key.revoked_at} onClick={() => void revokeAgentKey(key.key_id)}>Revoke</button></div>)}</div>}</section></>}<section className="card"><h2>New analysis</h2><label className="drop" htmlFor="media-file"><span>{file ? file.name : 'Choose audio or video'}</span><input id="media-file" ref={fileInput} type="file" accept="audio/*,video/*,.mp3,.m4a,.mp4,.wav,.aac,.flac,.ogg,.opus,.webm,.wma,.aiff,.aif,.amr,.caf,.mka,.mkv" onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label><button disabled={!file || busy} onClick={start}>{busy ? 'Working…' : 'Start analysis'}</button>{busy && uploadProgress > 0 && <div className="upload-state"><div className="row"><span>Uploading</span><span>{uploadProgress}%</span></div><progress aria-label="Upload progress" max="100" value={uploadProgress} /></div>}<p className="message" role="status">{message}</p></section>{job && <section className="card" aria-live="polite"><div className="row"><h2>Job status</h2><strong className="status">{job.status.replace(/_/g, ' ')}</strong></div><div className="job-status-details"><div><p className="muted">{job.filename ?? 'File'} · {formatBytes(job.size_bytes)} · {formatDuration(job.duration_seconds)}</p><p className="muted">{job.step.replace(/_/g, ' ')} · {job.progress}%</p></div><DownloadMenu job={job} onDownload={(jobId, artifact) => void downloadArtifact(jobId, artifact)} /></div>{job.transcript_quality_warnings && job.transcript_quality_warnings.length > 0 && <aside className="quality-check" aria-label="Transcript quality checks"><strong>Transcript quality check</strong><p>Automated local heuristics only — please review the transcript.</p><ul>{job.transcript_quality_warnings.map((warning, index) => <li key={`${warning.code}-${index}`}>{warning.segment ? <strong>Segment {warning.segment}: </strong> : null}{warning.message}</li>)}</ul></aside>}{!terminal.includes(job.status) && <button className="secondary" disabled={busy} onClick={() => void cancelJob(job.job_id)}>{cancellingJobIds.includes(job.job_id) ? 'Cancelling…' : 'Cancel job'}</button>}{job.error_message && <div className="notice"><p className="error">{job.error_message}</p>{job.media_id && <button disabled={busy} onClick={retryJob}>Retry analysis</button>}</div>}</section>}{history.length > 0 && <section className="card"><h2>History</h2><div className="key-list">{history.map((item) => <div className="job-card-details" key={item.job_id}><div><strong>{item.status.replace(/_/g, ' ')}</strong><p className="hint">{item.filename ?? 'File'} · {formatBytes(item.size_bytes)} · {formatDuration(item.duration_seconds)} · {item.created_at ? new Date(item.created_at).toLocaleString() : 'Recent'}</p></div><span className="muted">{item.progress}%</span>{!terminal.includes(item.status) && <button type="button" className="secondary icon-button" aria-label={`Cancel ${item.filename ?? 'running job'}`} title="Cancel job" disabled={cancellingJobIds.includes(item.job_id)} onClick={() => void cancelJob(item.job_id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button>}<DownloadMenu job={item} onDownload={(jobId, artifact) => void downloadArtifact(jobId, artifact)} /></div>)}</div><p className="hint">Jobs and related files are kept for seven days.</p></section>}</main>;
+  return <main className="shell"><header className="topbar"><div><p className="eyebrow">AMVO AI / workspace</p><h1>Transcribe and understand.</h1><p className="muted">Signed in as {user.email ?? user.uid}</p></div><div><button className="secondary" onClick={() => setSettingsOpen(!settingsOpen)}>{settingsOpen ? 'Close settings' : 'Settings'}</button> <button className="secondary" onClick={() => void signOut(auth)}>Sign out</button></div></header>{settingsOpen && <><section className="card"><h2>Personal prompts</h2><p className="muted">Leave either prompt blank to use its built-in default. Changes apply to new jobs.</p><form className="key-form" onSubmit={(event) => void saveSettings(event)}><label>Transcription prompt<textarea rows={5} value={transcriptionPrompt} onChange={(event) => setTranscriptionPrompt(event.target.value)} /></label><label>Summary prompt<textarea rows={8} value={summaryPrompt} onChange={(event) => setSummaryPrompt(event.target.value)} /></label><button>Save prompts</button><p role="status">{settingsMessage}</p></form></section><section className="card"><h2>API management</h2><form className="key-form" onSubmit={(event) => { event.preventDefault(); void createAgentKey(); }}><label>Key name<input required maxLength={80} value={agentName} onChange={(event) => setAgentName(event.target.value)} /></label><fieldset><legend>Permissions</legend><div className="scope-grid">{agentScopes.map((scope) => <label key={scope}><input type="checkbox" checked={selectedScopes.includes(scope)} onChange={(event) => setSelectedScopes((current) => event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))} />{scope}</label>)}</div></fieldset><button disabled={agentBusy || selectedScopes.length === 0}>{agentBusy ? 'Working…' : 'Generate API key'}</button></form>{newAgentKey && <div className="key-reveal" role="status"><strong>Copy this key now — it cannot be viewed again.</strong><div className="key-copy"><code>{newAgentKey}</code><button type="button" className="secondary" onClick={() => void navigator.clipboard.writeText(newAgentKey)}>Copy key</button></div></div>}{agentError && <p className="error" role="alert">{agentError}</p>}{agentKeys.length > 0 && <div className="key-list">{agentKeys.map((key) => <div className="key-item" key={key.key_id}><div><strong>{key.name}</strong><p className="hint">amvo_agent_…{key.key_hint} · {key.scopes.join(', ')}</p><span className={key.revoked_at ? 'error' : 'status'}>{key.revoked_at ? 'Revoked' : 'Active'}</span>{key.last_used_at && <span className="hint"> · Last used {new Date(key.last_used_at).toLocaleString()}</span>}</div><button className="secondary" disabled={busy || !!key.revoked_at} onClick={() => void revokeAgentKey(key.key_id)}>Revoke</button></div>)}</div>}</section></>}<section className="card"><h2>New analysis</h2><label className="drop" htmlFor="media-file"><span>{file ? file.name : 'Choose audio or video'}</span><input id="media-file" ref={fileInput} type="file" accept={filePickerAccept} onChange={(event) => setFile(event.target.files?.[0] ?? null)} /></label><button disabled={!file || busy} onClick={start}>{busy ? 'Working…' : 'Start analysis'}</button>{busy && uploadProgress > 0 && <div className="upload-state"><div className="row"><span>Uploading</span><span>{uploadProgress}%</span></div><progress aria-label="Upload progress" max="100" value={uploadProgress} /></div>}<p className="message" role="status">{message}</p></section>{job && <section className="card" aria-live="polite"><div className="row"><h2>Job status</h2><strong className="status">{job.status.replace(/_/g, ' ')}</strong></div><div className="job-status-details"><div><p className="muted">{job.filename ?? 'File'} · {formatBytes(job.size_bytes)} · {formatDuration(job.duration_seconds)}</p><p className="muted">{job.step.replace(/_/g, ' ')} · {job.progress}%</p></div><DownloadMenu job={job} onDownload={(jobId, artifact) => void downloadArtifact(jobId, artifact)} /></div>{job.transcript_quality_warnings && job.transcript_quality_warnings.length > 0 && <aside className="quality-check" aria-label="Transcript quality checks"><strong>Transcript quality check</strong><p>Automated local heuristics only — please review the transcript.</p><ul>{job.transcript_quality_warnings.map((warning, index) => <li key={`${warning.code}-${index}`}>{warning.segment ? <strong>Segment {warning.segment}: </strong> : null}{warning.message}</li>)}</ul></aside>}{!terminal.includes(job.status) && <button className="secondary" disabled={busy} onClick={() => void cancelJob(job.job_id)}>{cancellingJobIds.includes(job.job_id) ? 'Cancelling…' : 'Cancel job'}</button>}{job.error_message && <div className="notice"><p className="error">{job.error_message}</p>{job.media_id && <button disabled={busy} onClick={retryJob}>Retry analysis</button>}</div>}</section>}{history.length > 0 && <section className="card"><h2>History</h2><div className="key-list">{history.map((item) => <div className="job-card-details" key={item.job_id}><div><strong>{item.status.replace(/_/g, ' ')}</strong><p className="hint">{item.filename ?? 'File'} · {formatBytes(item.size_bytes)} · {formatDuration(item.duration_seconds)} · {item.created_at ? new Date(item.created_at).toLocaleString() : 'Recent'}</p></div><span className="muted">{item.progress}%</span>{!terminal.includes(item.status) && <button type="button" className="secondary icon-button" aria-label={`Cancel ${item.filename ?? 'running job'}`} title="Cancel job" disabled={cancellingJobIds.includes(item.job_id)} onClick={() => void cancelJob(item.job_id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg></button>}<DownloadMenu job={item} onDownload={(jobId, artifact) => void downloadArtifact(jobId, artifact)} /></div>)}</div><p className="hint">Jobs and related files are kept for seven days.</p></section>}</main>;
 }
