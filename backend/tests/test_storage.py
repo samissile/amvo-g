@@ -20,9 +20,14 @@ async def test_create_upload_session_normalizes_m4a_content_type(monkeypatch, co
     result = await storage.create_upload_session("user-1", "recording.m4a", content_type, 1234)
 
     saved_document = firestore.collection.return_value.document.return_value.set.call_args.args[0]
-    signed_url.assert_called_once_with(blob, "PUT", "audio/mp4")
+    signed_url.assert_called_once_with(
+        blob,
+        "PUT",
+        "audio/mp4",
+        headers={"x-goog-content-length-range": "1,1234"},
+    )
     assert saved_document["content_type"] == "audio/mp4"
-    assert result["headers"] == {"Content-Type": "audio/mp4"}
+    assert result["headers"] == {"Content-Type": "audio/mp4", "x-goog-content-length-range": "1,1234"}
     assert result["upload_url"] == "https://example.com/upload"
 
 
@@ -47,7 +52,7 @@ async def test_upload_preserves_display_filename_through_job_creation(
     bucket.blob.return_value = blob
     monkeypatch.setattr(storage, "_bucket", lambda: bucket)
     monkeypatch.setattr(storage, "get_firestore_client", lambda: firestore)
-    monkeypatch.setattr(storage, "_signed_url", lambda *args: "https://example.com/upload")
+    monkeypatch.setattr(storage, "_signed_url", lambda *args, **kwargs: "https://example.com/upload")
 
     upload = await storage.create_upload_session("user-1", filename, content_type, 1234)
 
@@ -136,3 +141,19 @@ def test_signed_url_uses_configured_signer(monkeypatch, configured_email, expect
     blob.generate_signed_url.assert_called_once()
     assert blob.generate_signed_url.call_args.kwargs["service_account_email"] == expected_email
     assert result == "https://example.com/signed-url"
+
+
+def test_signed_put_url_includes_content_length_range(monkeypatch):
+    credentials = MagicMock(token="mock-access-token")
+    blob = MagicMock()
+    blob.generate_signed_url.return_value = "https://example.com/signed-url"
+    with (
+        patch.object(storage.google.auth, "default", return_value=(credentials, "test-project")),
+    ):
+        storage._signed_url(blob, "PUT", "audio/mpeg", headers={"x-goog-content-length-range": "1,2048"})
+
+    kwargs = blob.generate_signed_url.call_args.kwargs
+    assert kwargs["method"] == "PUT"
+    assert kwargs["content_type"] == "audio/mpeg"
+    assert kwargs["headers"] == {"x-goog-content-length-range": "1,2048"}
+    assert kwargs["version"] == "v4"

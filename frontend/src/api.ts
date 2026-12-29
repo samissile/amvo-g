@@ -7,11 +7,11 @@ export async function apiRequest<T>(path: string, token: string, init: RequestIn
   return body as T;
 }
 
-export function uploadToSignedUrl(url: string, file: File, contentType: string, onProgress: (percent: number) => void): Promise<void> {
+export function uploadToSignedUrl(url: string, file: File, headers: Record<string, string>, onProgress: (percent: number) => void): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open('PUT', url);
-    request.setRequestHeader('Content-Type', contentType);
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
     request.upload.onprogress = (event) => { if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100)); };
     request.onerror = () => reject(new Error('Upload failed. Check your connection and try again.'));
     request.onabort = () => reject(new Error('Upload cancelled.'));

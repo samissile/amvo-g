@@ -24,8 +24,6 @@ ALLOWED_SCOPES = frozenset(
         "media:write",
         "jobs:read",
         "jobs:write",
-        "transcripts:read",
-        "analysis:write",
         "exports:read",
         "webhooks:write",
     }

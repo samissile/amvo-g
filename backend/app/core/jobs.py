@@ -258,6 +258,8 @@ async def create_job(
         latest = await get_job_document(owner_uid, document["job_id"])
         if latest.get("status") == "cancelled":
             return _job_view(latest)
+        from app.core.webhooks import schedule_job_webhooks
+        schedule_job_webhooks(owner_uid, document["job_id"], "failed")
         raise
     return _job_view(document)
 
@@ -296,6 +298,16 @@ async def get_job_document(owner_uid: str, job_id: str) -> dict[str, Any]:
     return snapshot.to_dict() or {}
 
 
+async def list_jobs(owner_uid: str) -> list[dict[str, Any]]:
+    def read() -> list[dict[str, Any]]:
+        snapshots = get_firestore_client().collection(JOB_COLLECTION).where("owner_uid", "==", owner_uid).stream()
+        items = [_job_view(item.to_dict() or {}) for item in snapshots]
+        items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+        return items[:100]
+
+    return await asyncio.to_thread(read)
+
+
 async def get_job(owner_uid: str, job_id: str) -> dict[str, Any]:
     document = await get_job_document(owner_uid, job_id)
     return _job_view(document)
@@ -310,6 +322,9 @@ async def cancel_job(owner_uid: str, job_id: str) -> dict[str, Any]:
     if document.get("status") in TERMINAL_STATES:
         return _job_view(document)
     latest = await asyncio.to_thread(_conditional_update, snapshot.reference, {"status": "cancelled", "step": "cancelled", "progress": 100, "completed_at": _now(), "updated_at": _now(), **_clear_lease_fields()}, allowed_terminal=False)
+    if latest.get("status") == "cancelled" and document.get("status") not in TERMINAL_STATES:
+        from app.core.webhooks import schedule_job_webhooks
+        schedule_job_webhooks(owner_uid, job_id, "cancelled")
     return _job_view(latest)
 
 
@@ -380,6 +395,9 @@ async def execute_job(job_id: str) -> dict[str, Any]:
             },
         )
         logger.info("Job failed without retry job_id=%s error_code=%s", job_id, exc.code)
+        if latest.get("status") == "failed":
+            from app.core.webhooks import schedule_job_webhooks
+            schedule_job_webhooks(latest.get("owner_uid") or document.get("owner_uid"), job_id, "failed")
         return _job_view(latest)
     except Exception:
         logger.exception("Unhandled job processing failure job_id=%s", job_id)
@@ -397,6 +415,12 @@ async def execute_job(job_id: str) -> dict[str, Any]:
                 **_clear_lease_fields(),
             },
         )
+        if latest.get("status") == "failed":
+            from app.core.webhooks import schedule_job_webhooks
+            schedule_job_webhooks(latest.get("owner_uid") or document.get("owner_uid"), job_id, "failed")
         return _job_view(latest)
     document.update(result)
+    if result.get("status") in TERMINAL_STATES:
+        from app.core.webhooks import schedule_job_webhooks
+        schedule_job_webhooks(document.get("owner_uid"), job_id, result.get("status"))
     return _job_view(document)

@@ -18,7 +18,7 @@ In addition to the upload/job endpoints below, the app calls:
 | `GET` | `/api/v1/settings` | Get saved transcription and summary prompts plus built-in defaults. |
 | `PUT` | `/api/v1/settings` | Save prompts for future jobs; body fields are `transcription_prompt` (max 4000 chars) and `summary_prompt` (max 8000 chars); response includes `ok: true` and the saved fields. |
 
-The web app creates jobs with `job_type: "transcription_analysis"`, polls job status approximately every three seconds, and uses `POST /jobs/{job_id}/cancel` or `GET /jobs/{job_id}/artifacts/{artifact}` for cancellation and downloads. The UI supports audio/video selection; actual accepted content types and size constraints are enforced by the upload API, not by the file picker. Agent clients do not have settings or job-list endpoints in the current implementation.
+The web app creates jobs with `job_type: "transcription_analysis"`, polls job status approximately every three seconds, and uses `POST /jobs/{job_id}/cancel` or `GET /jobs/{job_id}/artifacts/{artifact}` for cancellation and downloads. The UI file picker is limited to the same content types the upload API accepts. Agent clients can list jobs with `GET /api/v1/agent/jobs` and register webhooks; they still do not have a settings endpoint.
 
 ## Agent quickstart
 
@@ -31,8 +31,11 @@ curl -X POST "$AMVO_API/api/v1/agent/media/uploads" \
   -H "Content-Type: application/json" \
   -d '{"filename":"meeting.mp3","content_type":"audio/mpeg","size_bytes":1234567}'
 
-# 2. Upload the bytes to the returned upload_url. Use the returned Content-Type.
-curl -X PUT "$UPLOAD_URL" -H "Content-Type: audio/mpeg" --data-binary @meeting.mp3
+# 2. Upload the bytes to the returned upload_url. Send every returned header.
+curl -X PUT "$UPLOAD_URL" \
+  -H "Content-Type: audio/mpeg" \
+  -H "x-goog-content-length-range: 1,1234567" \
+  --data-binary @meeting.mp3
 
 # 3. Confirm the upload and retain media_id
 curl -X POST "$AMVO_API/api/v1/agent/media/uploads/$SESSION_ID/confirm" \
@@ -45,8 +48,9 @@ curl -X POST "$AMVO_API/api/v1/agent/jobs" \
   -H "Content-Type: application/json" \
   -d '{"media_id":"MEDIA_ID","job_type":"transcription_analysis","language":"en"}'
 
-# 5. Poll until status is terminal
+# 5. Poll until status is terminal, or wait for a webhook
 curl "$AMVO_API/api/v1/agent/jobs/$JOB_ID" -H "X-Agent-Key: $AMVO_AGENT_KEY"
+curl "$AMVO_API/api/v1/agent/jobs" -H "X-Agent-Key: $AMVO_AGENT_KEY"
 
 # 6. Request an artifact URL after completion
 curl "$AMVO_API/api/v1/agent/jobs/$JOB_ID/artifacts/transcript" \
@@ -139,13 +143,13 @@ Response `201`:
   "object_name": "users/OWNER/uploads/SESSION/meeting.mp3",
   "upload_url": "https://storage.googleapis.com/...",
   "method": "PUT",
-  "headers": {"Content-Type": "audio/mpeg"},
+  "headers": {"Content-Type": "audio/mpeg", "x-goog-content-length-range": "1,1234567"},
   "expires_at": "2025-01-01T00:15:00+00:00",
   "max_bytes": 2147483648
 }
 ```
 
-Upload directly to `upload_url` with `PUT`. The signed URL is independent of the API authentication header; send the exact `Content-Type` returned by the API and the file as the request body.
+Upload directly to `upload_url` with `PUT`. The signed URL is independent of the API authentication header; send every header returned by the API, including the exact `Content-Type` and `x-goog-content-length-range` (`1,<size_bytes>`), and the file as the request body. Cloud Storage rejects a body outside that range. Confirm still checks that the stored size matches the declared size.
 
 ### `POST /api/v1/agent/media/uploads/{session_id}/confirm`
 
@@ -228,6 +232,11 @@ Response `201` is a job object. It usually starts as `dispatched` after Cloud Ta
 }
 ```
 
+### `GET /api/v1/agent/jobs`
+
+**Auth:** `X-Agent-Key`; scope `jobs:read`  
+Returns `{ "jobs": [...] }` with the caller’s most recent 100 jobs, newest first. Browser clients keep using `GET /api/v1/jobs` with a Firebase ID token.
+
 ### `GET /api/v1/agent/jobs/{job_id}`
 
 **Auth:** `X-Agent-Key`; scope `jobs:read`  
@@ -284,7 +293,7 @@ Request:
 
 `name` is 1–80 characters. `expires_at` is optional and must be in the future. Allowed scopes are:
 
-`media:read`, `media:write`, `jobs:read`, `jobs:write`, `transcripts:read`, `analysis:write`, `exports:read`, `webhooks:write`.
+`media:read`, `media:write`, `jobs:read`, `jobs:write`, `exports:read`, `webhooks:write`.
 
 Response `201`:
 
@@ -331,6 +340,7 @@ For a browser or trusted integration using a Firebase ID token, the media and jo
 - `POST /api/v1/media/uploads/{session_id}/confirm`
 - `GET /api/v1/media/{media_id}/download`
 - `GET /api/v1/jobs` (Firebase ID token; returns the most recent 100 jobs)
+- `GET /api/v1/agent/jobs` (`X-Agent-Key`, `jobs:read`; same 100-job list)
 - `GET /api/v1/settings` and `PUT /api/v1/settings` (Firebase ID token; per-user transcription and summary prompts)
 - `POST /api/v1/jobs`
 - `GET /api/v1/jobs/{job_id}`
@@ -339,7 +349,7 @@ For a browser or trusted integration using a Firebase ID token, the media and jo
 
 The request and response schemas are identical; replace `X-Agent-Key` with `Authorization: Bearer <firebase-id-token>`.
 
-The web app displays job history and keeps polling the active job every three seconds. Its prompt settings are stored per user and apply to new jobs; blank prompts use built-in defaults. The upload control accepts common audio/video extensions, but the backend's supported content types and size limits remain authoritative. Signed upload URLs are used for the actual file transfer, so the Firebase token is sent only to the API, not to Cloud Storage.
+The web app displays job history and keeps polling the active job every three seconds. Its prompt settings are stored per user and apply to new jobs; blank prompts use built-in defaults. The upload control offers the backend's supported content types. Signed upload URLs are used for the actual file transfer, so the Firebase token is sent only to the API, not to Cloud Storage.
 
 1. Preserve `media_id` and `job_id`; do not infer them from filenames.
 2. Use a deterministic `Idempotency-Key` for job creation retries.
@@ -347,7 +357,38 @@ The web app displays job history and keeps polling the active job every three se
 4. Treat signed URLs as secrets and use them before their 900-second expiry.
 5. Poll jobs with exponential backoff and stop at the four terminal statuses.
 6. Keep the agent key in a secret store. It cannot be recovered after creation; revoke and create a new key if it is exposed.
-7. The API does not currently expose webhooks, despite `webhooks:write` being an allowed credential scope. Polling is the supported completion mechanism.
+7. Polling remains supported. Agents with `webhooks:write` can also register an HTTPS callback for terminal job status.
+
+## Webhooks
+
+### `POST /api/v1/agent/webhooks`
+
+**Auth:** `X-Agent-Key`; scope `webhooks:write`  
+Registers a callback URL for the key owner.
+
+```json
+{"url":"https://hooks.example.com/amvo"}
+```
+
+The URL must be HTTPS. Localhost, link-local, private, and other non-public targets are rejected. Response `201` includes `webhook_id`, `url`, `created_at`, a one-time `secret`, and `signature_header` (`X-AMVO-Signature`). Store the secret; list does not return it again.
+
+### `GET /api/v1/agent/webhooks`
+
+**Auth:** `X-Agent-Key`; scope `webhooks:write`  
+Returns `{ "webhooks": [{ "webhook_id", "url", "created_at" }] }`.
+
+### `DELETE /api/v1/agent/webhooks/{webhook_id}`
+
+**Auth:** `X-Agent-Key`; scope `webhooks:write`  
+Deletes the webhook and returns `204 No Content`.
+
+When a job reaches `completed`, `partially_completed`, `failed`, or `cancelled`, AMVO POSTs JSON to each registered URL:
+
+```json
+{"job_id":"job-id","status":"completed","timestamp":"2025-01-01T00:00:00+00:00"}
+```
+
+The raw body is signed with HMAC-SHA256 using the webhook secret. Verify `X-AMVO-Signature: sha256=<hex digest>`. Delivery failures are logged and do not change job status.
 
 ## Operational limits and implementation notes
 
@@ -357,3 +398,5 @@ The web app displays job history and keeps polling the active job every three se
 - Transcripts and analyses are returned through signed URLs; they are not embedded in the job response.
 - The readiness endpoint currently reports a static ready response; it does not verify every external dependency.
 - The internal `POST /api/v1/internal/jobs/{job_id}/execute` callback is for Cloud Tasks OIDC requests only. Agents must not call it.
+- The internal `POST /api/v1/internal/retention` callback uses the same OIDC check and is intended for Cloud Scheduler. Agents must not call it.
+- Jobs and related files are kept for seven days.
