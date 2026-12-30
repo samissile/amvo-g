@@ -12,6 +12,9 @@ def test_dropped_scopes_are_rejected_for_new_keys():
     assert "transcripts:read" not in ALLOWED_SCOPES
     assert "analysis:write" not in ALLOWED_SCOPES
     assert "webhooks:write" in ALLOWED_SCOPES
+    assert "settings:read" in ALLOWED_SCOPES
+    assert "settings:write" in ALLOWED_SCOPES
+    assert _validate_scopes(["settings:read", "settings:write"]) == frozenset({"settings:read", "settings:write"})
     with pytest.raises(AppError) as error:
         _validate_scopes(["jobs:read", "transcripts:read"])
     assert error.value.code == "INVALID_SCOPE"

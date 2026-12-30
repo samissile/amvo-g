@@ -19,6 +19,8 @@ Endpoints:
 - `POST|GET|DELETE /api/v1/agent-keys` (Firebase ID token)
 - `GET /api/v1/agent/me` (`X-Agent-Key`)
 - `GET /api/v1/agent/jobs` (`X-Agent-Key`, `jobs:read`)
+- `GET /api/v1/agent/settings` (`X-Agent-Key`, `settings:read`)
+- `PUT /api/v1/agent/settings` (`X-Agent-Key`, `settings:write`)
 - `POST|GET|DELETE /api/v1/agent/webhooks` (`X-Agent-Key`, `webhooks:write`)
 - `POST /api/v1/media/uploads` (Firebase ID token)
 - `POST /api/v1/media/uploads/{session_id}/confirm` (Firebase ID token)

@@ -12,12 +12,14 @@ from app.api.jobs import router as jobs_router
 from app.api.media import agent_router as agent_media_router
 from app.api.media import router as media_router
 from app.api.retention import router as retention_router
+from app.api.settings import agent_router as agent_settings_router
 from app.api.settings import router as settings_router
 from app.api.webhooks import router as agent_webhooks_router
 
 router = APIRouter()
 router.include_router(health_router)
 router.include_router(settings_router)
+router.include_router(agent_settings_router)
 router.include_router(identity_router)
 router.include_router(agent_keys_router)
 router.include_router(agent_router)
