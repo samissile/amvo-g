@@ -18,7 +18,7 @@ In addition to the upload/job endpoints below, the app calls:
 | `GET` | `/api/v1/settings` | Get saved transcription and summary prompts plus built-in defaults. |
 | `PUT` | `/api/v1/settings` | Save prompts for future jobs; body fields are `transcription_prompt` (max 4000 chars) and `summary_prompt` (max 8000 chars); response includes `ok: true` and the saved fields. |
 
-The web app creates jobs with `job_type: "transcription_analysis"`, polls job status approximately every three seconds, and uses `POST /jobs/{job_id}/cancel` or `GET /jobs/{job_id}/artifacts/{artifact}` for cancellation and downloads. The UI file picker is limited to the same content types the upload API accepts. Agent clients can list jobs with `GET /api/v1/agent/jobs` and register webhooks; they still do not have a settings endpoint.
+The web app creates jobs with `job_type: "transcription_analysis"`, polls job status approximately every three seconds, and uses `POST /jobs/{job_id}/cancel` or `GET /jobs/{job_id}/artifacts/{artifact}` for cancellation and downloads. The UI file picker is limited to the same content types the upload API accepts. Agent clients can list jobs with `GET /api/v1/agent/jobs`, register webhooks, and read or update the key owner's saved prompts with `GET`/`PUT /api/v1/agent/settings`. Job create still does not accept per-job prompts; saved prompts apply to new jobs for that owner.
 
 ## Agent quickstart
 
@@ -277,6 +277,40 @@ Response:
 
 Artifact URLs expire after 15 minutes. Request a fresh URL when needed. An artifact that is valid but not ready returns `409 ARTIFACT_NOT_READY`; an unknown artifact name returns `404 ARTIFACT_NOT_FOUND`.
 
+## Settings API
+
+Saved prompts belong to the key owner. Agents cannot read or write another user's settings. Blank prompts use the built-in defaults on new jobs. Job create does not accept per-job prompt fields.
+
+### `GET /api/v1/agent/settings`
+
+**Auth:** `X-Agent-Key`; scope `settings:read`  
+Returns the owner's saved transcription and summary prompts plus the built-in defaults:
+
+```json
+{
+  "transcription_prompt": "",
+  "summary_prompt": "",
+  "default_transcription_prompt": "Please provide a verbatim transcription of this audio file. ...",
+  "default_summary_prompt": "請根據以下演講稿進行分析，並以繁體中文回答：..."
+}
+```
+
+### `PUT /api/v1/agent/settings`
+
+**Auth:** `X-Agent-Key`; scope `settings:write`  
+Saves prompts for future jobs owned by the same account. Existing keys without `settings:write` cannot update prompts.
+
+Request:
+
+```json
+{
+  "transcription_prompt": "Transcribe verbatim, including speaker names when spoken.",
+  "summary_prompt": "Summarize the meeting in English with action items."
+}
+```
+
+`transcription_prompt` is limited to 4000 characters. `summary_prompt` is limited to 8000 characters. Response includes `ok: true` and the saved fields.
+
 ## Agent key management (Firebase-authenticated)
 
 These endpoints manage credentials for the current Firebase user. They are useful for an account-management integration, but an agent cannot bootstrap its own key.
@@ -293,7 +327,7 @@ Request:
 
 `name` is 1–80 characters. `expires_at` is optional and must be in the future. Allowed scopes are:
 
-`media:read`, `media:write`, `jobs:read`, `jobs:write`, `exports:read`, `webhooks:write`.
+`media:read`, `media:write`, `jobs:read`, `jobs:write`, `exports:read`, `webhooks:write`, `settings:read`, `settings:write`.
 
 Response `201`:
 
@@ -342,6 +376,8 @@ For a browser or trusted integration using a Firebase ID token, the media and jo
 - `GET /api/v1/jobs` (Firebase ID token; returns the most recent 100 jobs)
 - `GET /api/v1/agent/jobs` (`X-Agent-Key`, `jobs:read`; same 100-job list)
 - `GET /api/v1/settings` and `PUT /api/v1/settings` (Firebase ID token; per-user transcription and summary prompts)
+- `GET /api/v1/agent/settings` (`X-Agent-Key`, `settings:read`; same prompt settings for the key owner)
+- `PUT /api/v1/agent/settings` (`X-Agent-Key`, `settings:write`; same prompt settings for the key owner)
 - `POST /api/v1/jobs`
 - `GET /api/v1/jobs/{job_id}`
 - `GET /api/v1/jobs/{job_id}/artifacts/{artifact}`

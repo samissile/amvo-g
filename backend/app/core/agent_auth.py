@@ -26,6 +26,8 @@ ALLOWED_SCOPES = frozenset(
         "jobs:write",
         "exports:read",
         "webhooks:write",
+        "settings:read",
+        "settings:write",
     }
 )
 

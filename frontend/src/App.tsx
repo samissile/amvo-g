@@ -29,7 +29,7 @@ function getUploadContentType(file: File): string {
 }
 const formatBytes = (bytes?: number) => bytes == null ? 'Size unavailable' : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 const formatDuration = (seconds?: number) => seconds == null ? 'Duration pending' : `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-const agentScopes = ['media:read', 'media:write', 'jobs:read', 'jobs:write', 'exports:read', 'webhooks:write'];
+const agentScopes = ['media:read', 'media:write', 'jobs:read', 'jobs:write', 'exports:read', 'webhooks:write', 'settings:read', 'settings:write'];
 const terminal = ['completed', 'partially_completed', 'failed', 'cancelled'];
 const downloadFiles: Array<{ artifact: string; label: string; field: keyof Job }> = [
   { artifact: 'transcript', label: 'Transcript (.txt)', field: 'transcript_text_object' },
